@@ -1,6 +1,6 @@
 # Willy · Visão geral e funcionalidades
 
-Atualizado em 25/11/2026 · base: `main` com o Willy 1.14.6 · cada afirmação foi conferida no código, e os números de comportamento (exemplos de saída, tamanhos, contagens) foram medidos.
+Atualizado em 29/11/2026 · base: `main` com o Willy 1.14.6 · cada afirmação foi conferida no código, e os números de comportamento (exemplos de saída, tamanhos, contagens) foram medidos.
 
 ## Visão geral
 
@@ -8,10 +8,10 @@ O Willy é um assistente de voz para Windows: você aperta um atalho, fala, e o 
 
 A transcrição usa o Whisper hospedado na Groq (`whisper-large-v3-turbo` por padrão), e o refino usa um LLM da Groq (`openai/gpt-oss-120b` por padrão). O app roda localmente em Python 3.12, com interface em CustomTkinter e integração direta com a API Win32.
 
-| Indicador | Valor em 25/11/2026 |
+| Indicador | Valor em 29/11/2026 |
 | --- | --- |
-| Código do produto | 24.401 linhas em 66 arquivos (`core/`, `ui/`, `willy.py`, `versao.py`) |
-| Testes | 1.921 testes em 134 arquivos `test_*.py`, 33.355 linhas (`python -m unittest discover -s tests`) |
+| Código do produto | 24.422 linhas em 66 arquivos (`core/`, `ui/`, `willy.py`, `versao.py`) |
+| Testes | 1.928 testes em 134 arquivos `test_*.py`, 33.596 linhas (`python -m unittest discover -s tests`) |
 | Histórico | 330 commits desde 17/09/2026 e 28 PRs no repositório privado antes da abertura na 1.14.1. Os números de PR citados nas versões anteriores são de lá. O repositório público começa na 1.14.1 com 1 commit e numera os PRs dele a partir do #1 |
 | Versão | 1.14.6, definida só em `versao.py` |
 | Plataforma | Windows 10/11, executável via PyInstaller + instalador Inno Setup |
@@ -239,7 +239,7 @@ Na entrega, todos os modos ainda aplicam as substituições fonéticas.
 | --- | --- | --- | --- |
 | Transcrição | `whisper-large-v3-turbo` (`GROQ_MODEL`) | 25 s; 45 s em arquivos | Erro classificado; áudio salvo para reenvio |
 | Tradução | `whisper-large-v3` (`GROQ_TRANSLATE_MODEL`) | 25 s | Idem |
-| Tradução para espanhol | LLM escolhido, depois Smart e Flash de reserva | 20 s por pedaço | Em 429 em todos os modelos, espera o tempo pedido pela Groq (`retry-after`, depois `x-ratelimit-reset-tokens`, ou 20 s) até 65 s, com até 2 esperas seguidas no mesmo pedaço ("Aguardando a cota da Groq (N s)..." na pílula), e retoma do mesmo pedaço. Acima de 65 s, no 3º limite seguido do pedaço, sem rede ou com 5xx, guarda o áudio na fila (com a transcrição em português no bloco 0); recusa ou resposta vazia cola o português e avisa ("Sem tradução: o texto ficou em português") |
+| Tradução para espanhol | LLM escolhido, depois Smart e Flash de reserva | 20 s por pedaço | Em 429 em todos os modelos, espera o tempo pedido pela Groq (`retry-after`, depois `x-ratelimit-reset-tokens`, ou 20 s) até 65 s, com até 2 esperas seguidas no mesmo pedaço, e retoma do mesmo pedaço (o pipeline envia `"Aguardando a cota da Groq (N s)..."` no estado `processing`, mas a pílula ignora `msg` nesse estado e mantém `"Willy traduzindo para Espanhol..."`, ver "Em aberto"). Acima de 65 s, no 3º limite seguido do pedaço, sem rede ou com 5xx, guarda o áudio na fila (com a transcrição em português no bloco 0). Recusa ou resposta vazia cola o português e avisa ("Sem tradução: o texto ficou em português") |
 | Tradução para inglês no Histórico | LLM escolhido, depois Smart e Flash de reserva (`translate_to_english`) | 20 s por pedaço | Em pedaços de até 4.000 caracteres cortados no fim de uma frase, com os termos do vocabulário preservados e a mesma espera de cota por pedaço da tradução para espanhol. Se falhar ou vier vazia, mantém o texto do cartão e avisa |
 | Refino | LLM escolhido, depois Smart e Flash de reserva | 4,5 s | Entrega o texto sem refino e avisa |
 | Transformar | LLM escolhido, depois Smart e Flash de reserva | 8 s | Não cola nada e avisa; sem rede, ou com 429 ou 5xx em todos os modelos, guarda o áudio na fila |
@@ -423,7 +423,7 @@ Uma barra de 340 a 520 px que não rouba o foco (`WS_EX_NOACTIVATE`), com quatro
 | --- | --- | --- |
 | Ouvindo | "Willy ouvindo…" ou o texto do modo; contagem regressiva do silêncio; cronômetro no modo manual e na reunião | até parar |
 | Processando | "transcrevendo", "polindo com IA", "gerando Ata", "traduzindo"… | até terminar |
-| Sucesso | "Willy colou seu prompt!" ou aviso de troca por limite ("Colado com Flash (limite no Smart)") | 0,9 s |
+| Sucesso | "Willy colou seu prompt!" (0,9 s) ou aviso de troca por limite ("Colado com Flash (limite no Smart)", 2,2 s) | 0,9 s (2,2 s no aviso 429) |
 | Cancelado | "Willy não ouviu nada" | 0,65 s |
 | Reenviar | "…áudio salvo. Clique p/ reenviar" | 5,5 s |
 | Erro | mensagem do erro | 1,8 s |
@@ -547,7 +547,7 @@ Toda falha da transcrição é classificada pelo tipo da exceção, e a categori
 
 ## Build, testes e qualidade
 
-O app é empacotado pelo PyInstaller numa pasta `dist/Willy` e distribuído por um instalador Inno Setup. O linter (`ruff check .`) e os 1.921 testes rodam no CI em Windows a cada push na `main` e em cada PR. Os 12 de geometria real do dashboard rodam num processo próprio (`TestGeometriaEmProcessoProprio`): na suíte, o `set_widget_scaling` do CTk percorria janelas de testes anteriores já destruídas e travava ou derrubava o Python.
+O app é empacotado pelo PyInstaller numa pasta `dist/Willy` e distribuído por um instalador Inno Setup. O linter (`ruff check .`) e os 1.928 testes rodam no CI em Windows a cada push na `main` e em cada PR. Os 12 de geometria real do dashboard rodam num processo próprio (`TestGeometriaEmProcessoProprio`): na suíte, o `set_widget_scaling` do CTk percorria janelas de testes anteriores já destruídas e travava ou derrubava o Python.
 
 **Distribuição**
 
@@ -572,12 +572,12 @@ Um workflow do GitHub Actions (`.github/workflows/testes.yml`) roda em `windows-
 | Groq, pipeline e texto (inclui proteção contra recusa do LLM da 1.14.3, 1.14.4 e 1.14.5: detecção em PT/EN/ES, delimitação `<transcricao>`, reserva `CODER`, recusas educadas confirmadas entre famílias, avisos na pílula e rota de agente no copiloto em `test_groq_service.py`) | 8 | 101 |
 | Persistência, configuração e privacidade | 10 | 76 |
 | Integração com o Windows (atalhos, clipboard, contexto, TTS e som) | 11 | 76 |
-| Interface (abas, componentes, pílula, Spotlight, avatar, callbacks do painel isolado da 1.14.5 e modal de resumo de perfil e aviso de modelo nos Ajustes da 1.14.6) | 12 | 141 |
+| Interface (abas, componentes, pílula, Spotlight, avatar, callbacks do painel isolado da 1.14.5 e modal de resumo de perfil e aviso de modelo nos Ajustes da 1.14.6) | 12 | 142 |
 | Regressão e recursos por versão | 5 | 46 |
 | Invariantes do repositório (empacotamento, estrutura, tema, análise estática, versão) | 5 | 39 |
 | Segurança e resiliência: perfil (inclui `resumir_perfil` e preservação de modelo desconhecido na 1.14.6), cofre da chave, fila de áudio, cópia | 4 | 150 |
-| Pendências finais (Bloco 5 e 1.14.6): atalhos, pílula (inclui aviso por cima em atalho durante processamento), Vocabulário, modelos (inclui `modelo_desconhecido` e aviso na partida), Histórico, isolamento | 16 | 169 |
-| Auditoria de core e pipeline (Bloco 6A e 1.14.6): cadeia do ditado, LLM de reserva (inclui fallback 429 por thread e aviso verde na pílula), clipboard, atalhos, "Ei Willy", modo privado, arquivo, Win32 | 21 | 163 |
+| Pendências finais (Bloco 5 e 1.14.6): atalhos, pílula (inclui aviso por cima em atalho durante processamento e duração do aviso 429), confirmação de exclusão, Vocabulário, modelos (inclui `modelo_desconhecido` e aviso na partida), Histórico, isolamento | 16 | 173 |
+| Auditoria de core e pipeline (Bloco 6A e 1.14.6): cadeia do ditado, LLM de reserva (inclui fallback 429 por thread, apenas copiar, envio, transformação por voz, recusa aceita após 429 e aviso verde na pílula), clipboard, atalhos, "Ei Willy", modo privado, arquivo, Win32 | 21 | 165 |
 | Auditoria de interface, overlays e instalador (Bloco 6B, 1.14.1 e 1.14.2): captura de atalhos, busca, Histórico, Dashboard, pílula, teleprompter, vocabulário externo, instalador ponta a ponta (opt-in) e trava contra caminho da máquina de build em `__pycache__`, `.zip` e blocos zlib do `Willy.exe` (`test_instalador.py`) | 12 | 150 |
 | Fechamento de core e pipeline (Bloco 7A): corte por silêncio na C920, fila, prosa com "classe" e "Willy", Groq de verdade (opt-in) | 4 | 45 |
 | Fechamento de interface e templates (Bloco 7B): cópia no Win+V, escala da pílula, gatilho trocado no lugar, Histórico em lotes | 4 | 41 |
@@ -589,7 +589,7 @@ Um workflow do GitHub Actions (`.github/workflows/testes.yml`) roda em `windows-
 | Histórico com `raw_text`, reformatar/traduzir, ensinar vocabulário e regras por aplicativo (Bloco 12 e 1.14.6): `raw_text` preservado sob `_HISTORY_LOCK`, reformatar nos 5 tons e traduzir para inglês ou espanhol com `pontuar_perguntas` e `apply_replacements`, restaurar original sem IA, `Tab` no Spotlight, `extrair_correcao_vocabulario` e `learn_correction` sob `_VOCAB_LOCK`, `resolve_app_rule`, `.app_rules.json`, precedência no pipeline e normalização de tradução | 3 | 109 |
 | Porteiro Silero no corte por silêncio (1.13.0): fala seguida de batidas altas, fala desde o 1º quadro, batida na calibração, falha ao carregar o modelo, exceção no meio do stream, chave desligada, reamostrador em streaming e limiar com modelo roteirizado | 1 | 11 |
 | Guia Inicial, Credenciais no topo e Reverificar Cofre (1.14.0, 1.14.1 e 1.14.5): catálogo de credenciais, validação real da chave Groq, recarga do cofre sem reiniciar, assistente em 4 passos, erro de callback distinto de cofre ilegível, leitura protegida de `get_settings` em Ajustes e regra do placeholder `sua_chave_aqui` | 1 | 22 |
-| **Total** | 134 | 1.921 |
+| **Total** | 134 | 1.928 |
 
 **Invariantes que os testes garantem**
 
@@ -628,13 +628,13 @@ As 5 correções críticas da revisão de setembro estão na `main` desde 30/09 
 
 | Área | O que mudou |
 | --- | --- |
-| Resumo antes de restaurar perfil | Adicionada `ProfileManager.resumir_perfil` (somente leitura) e `ConfigManager.resumir_perfil`. Em `ui/tabs/tab_settings.py` (`_importar_perfil_json`), a restauração agora resume todas as seções do JSON (ajustes, se a chave Groq será ignorada, vocabulário, templates, histórico, regras por aplicativo com instrução limitada a 80 caracteres e até 10 pares de substituições com `"e mais N"`) num modal rolável baseado em `confirmar_exclusao` (estendido com tamanho opcional, botão não destrutivo `"Restaurar"` e corpo rolável sem mudar os três chamadores existentes). Cancelar não altera nada, e arquivo inválido falha sem abrir o modal |
+| Resumo antes de restaurar perfil | Adicionada `ProfileManager.resumir_perfil` (somente leitura) e `ConfigManager.resumir_perfil`. Em `ui/tabs/tab_settings.py` (`_importar_perfil_json`), a restauração agora resume todas as seções do JSON (ajustes, se a chave Groq será ignorada, vocabulário, templates, histórico, regras por aplicativo com instrução limitada a 80 caracteres e até 10 pares de substituições com `"e mais N"`) num modal rolável baseado em `confirmar_exclusao` (estendido com tamanho opcional, botão não destrutivo `"Restaurar"` e corpo rolável sem mudar os três chamadores existentes). Cancelar não altera nada, e arquivo inválido ou callback ausente falha sem abrir o modal |
 | Atalho durante processamento | Em `willy.py` (`_pronto_para_gravar`), quando `audio_mgr.is_processing` é verdadeiro, o Willy agora chama `atualizar_ui("error", "Aguarde o processo atual...", por_cima=True)` sem tocar som e sem cancelar o processamento, voltando ao estado `processing` anterior ao fim do aviso |
 | Regras por aplicativo com tradução | Em `ui/tabs/regras_por_app.py`, escolher `translate` ou `translate_es` desabilita `opt_tom` e `entry_instrucao` e exibe nota explicativa, reabilitando os dois campos ao voltar para `default` ou `transcribe`. Na fronteira de `sanitizar_regras_de_app` (`core/storage/settings_store.py`), modos de tradução sempre normalizam `tone` para `"default"` e `custom_instruction` para `""` |
 | Pós-processamento no Histórico | Em `willy.py` (`reformatar_texto`), `TextProcessor.apply_replacements` agora roda nas 7 ações e `TextProcessor.pontuar_perguntas` roda antes das substituições nos 5 tons (`TONS_DO_REFORMATAR`), sem rodar nas duas traduções. A limitação de `ditou_pontuacao` no texto já salvo no Histórico foi registrada em "Em aberto" |
 | Modelo fora do catálogo | Adicionada `modelo_desconhecido` em `core/modelos_llm.py` (falsa para modelos válidos, desligados e vazio). `ConfigManager` captura o valor desconhecido de `GROQ_LLM_MODEL` em `modelo_llm_substituido` antes de regravar o `.env` na carga e na importação de perfil, registra em `sys.stderr` e limpa o aviso ao salvar um modelo válido. O aviso aparece na seção Modelo LLM dos Ajustes (`"O modelo <valor> não está no catálogo. O Willy está usando o Smart."`) e uma vez na pílula na partida e após importar perfil |
-| Troca de modelo por limite 429 | Em `core/groq_service.py`, `completar_com_reserva` passou a registrar `(escolhido, usado)` por thread (`threading.local`) quando outro modelo responde após `RateLimitError` (preservando o registro entre pedaços em `_traduzir_texto`). Em `TranscriptionPipeline`, refino, tradução para espanhol, ata, transformar e ações mantêm o fluxo normal de sucesso e exibem mensagem verde curta na pílula com os nomes amigáveis (por exemplo `"Colado com Flash (limite no Smart)"`), sem acionar em recusa para o Coder nem em falha total |
-| Versão, testes e mutação | `versao.py` atualizado para `1.14.6`. Adicionados 21 testes cobrindo os 6 itens e caminhos de erro (1.921 testes em 134 arquivos) e 30 mutações independentes (30/30 mortas) |
+| Troca de modelo por limite 429 | Em `core/groq_service.py`, `completar_com_reserva` passou a registrar `(escolhido, usado)` por thread (`threading.local`) quando outro modelo responde após `RateLimitError` (preservando o registro entre pedaços em `_traduzir_texto`). Em `TranscriptionPipeline`, refino, tradução para espanhol, ata, transformar e ações mantêm o fluxo normal de sucesso e exibem mensagem verde curta na pílula com os nomes amigáveis (por exemplo `"Colado com Flash (limite no Smart)"`) por `2,2 s` (`DURACAO_SUCESSO_AVISO_MS` / `DURACAO_AVISO_FALLBACK_429_MS`), mantendo `0,9 s` no sucesso comum, sem acionar em recusa para o Coder nem em falha total |
+| Versão, testes, mutação e documentação | `versao.py` atualizado para `1.14.6`. Adicionados 28 testes nas duas rodadas (1.928 testes em 134 arquivos) e 42/42 mutações mortas (30 da rodada 1 e 12 da rodada 2). Documentação corrigida para o estado `processing` da pílula e os dois pontos restantes com fallback 429 silencioso em "Em aberto" |
 
 **Corrigido na 1.14.5 (PR #4)**
 
@@ -705,7 +705,7 @@ As 5 correções críticas da revisão de setembro estão na `main` desde 30/09 
 
 | Área | O que mudou |
 | --- | --- |
-| Tradução longa e fila | Em `GroqService._traduzir_texto` (`translate_to_spanish` e `translate_to_english`), quando nenhum modelo da cadeia responde e o primeiro erro passageiro foi um 429, lê a espera pedida pela Groq (`retry-after`, depois `x-ratelimit-reset-tokens`, ou 20 s) até 65 s, aguarda até 2 vezes seguidas no mesmo pedaço mostrando "Aguardando a cota da Groq (N s)..." e retoma do mesmo pedaço sem repetir os anteriores. No modo `translate_es` sem fatiar (até 20 MB), guarda a transcrição em português no bloco 0 da fila e a reaproveita no reenvio sem chamar o Whisper de novo |
+| Tradução longa e fila | Em `GroqService._traduzir_texto` (`translate_to_spanish` e `translate_to_english`), quando nenhum modelo da cadeia responde e o primeiro erro passageiro foi um 429, lê a espera pedida pela Groq (`retry-after`, depois `x-ratelimit-reset-tokens`, ou 20 s) até 65 s, aguarda até 2 vezes seguidas no mesmo pedaço mostrando "Aguardando a cota da Groq (N s)..." e retoma do mesmo pedaço sem repetir os anteriores (nota posterior: o contador nunca chegou à pílula porque o estado `processing` de `FloatingPill` ignora `msg`). No modo `translate_es` sem fatiar (até 20 MB), guarda a transcrição em português no bloco 0 da fila e a reaproveita no reenvio sem chamar o Whisper de novo |
 | Testes do Bloco 10 e regras | Testes de que o prompt de vocabulário do Whisper chega a cada pedaço nos caminhos fatiados acima de 20 MB (`transcribe`, `send`, `prompt`, `transform`, `meeting`, `translate` e arquivo externo) e da fronteira de 200 caracteres da exclamação no começo do ditado. Regras de operação do repositório em `AGENTS.md` |
 
 **Corrigido no Bloco 12 (PR #19, versão 1.12.0)**
@@ -913,6 +913,8 @@ Nenhuma pendência de código da lista de 08/10 segue aberta. A falha ao recarre
 | Baixa | Uma recusa pedida no Transformar Seleção ou num pedido ao Willy ("responda recusando o convite") só é colada depois que modelos das duas famílias recusam. São até 3 consultas à Groq, contra 1 antes da 1.14.3 | `core/groq_service.py` (`completar_com_reserva`) |
 | Baixa | O Arquiteto de Prompts só leva o contexto git (branch, arquivos alterados e último commit) quando o título da janela em foco traz o caminho completo de uma pasta. Com só o nome da pasta no título, como no título padrão do VS Code, o prompt sai sem esse contexto | `core/context.py` (`get_git_context`) |
 | Baixa | No "Reformatar / Traduzir" do Histórico, `reformatar_texto` não sabe se a pessoa ditou "ponto", "interrogação" ou "exclamação" (`ditou_pontuacao`). O Histórico guarda o texto depois que os comandos de voz já trocaram a palavra pelo sinal, então `pontuar_perguntas` roda nos cinco tons sem essa guarda | `willy.py` (`reformatar_texto`), `core/pipeline/transcription_pipeline.py` |
+| Baixa | Em `FloatingPill._resolver_visual_estado`, o estado `processing` ignora o argumento `msg` e sempre exibe o rótulo fixo do modo. Mensagens de progresso enviadas pelo pipeline ("Aguardando a cota da Groq (N s)...", "Transcrevendo bloco X de Y...", "Transcrevendo arquivo...") nunca aparecem na pílula | `ui/overlays/pill.py` |
+| Baixa | Com 429 no modelo escolhido, duas etapas ainda caem para um modelo de reserva sem avisar na tela: o Arquiteto de Prompts (`generate_agent_prompt` tem laço próprio fora de `completar_com_reserva`) e o "Reformatar / Traduzir" do Histórico (`reformatar_texto` não lê o fallback). A espera da cota só existe na tradução, e só quando nenhum modelo respondeu | `core/groq_service.py` (`generate_agent_prompt`), `willy.py` (`reformatar_texto`) |
 
 **Achados da revisão de 08/10**
 
