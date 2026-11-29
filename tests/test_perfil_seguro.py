@@ -23,7 +23,7 @@ from unittest.mock import MagicMock, patch
 from core.config import DEFAULT_OUTPUTS_DIR, ConfigManager, _parse_bool
 from core.storage.caminhos import eh_caminho_de_rede
 from tests.config_isolada import isolar_config
-from tests.willy_isolado import _funcao_do_willy
+from tests.willy_isolado import _funcao_do_willy, _funcoes_do_willy
 from ui.tabs.tab_history import HistoryTab
 
 RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -396,11 +396,12 @@ class TestImportNaUI(unittest.TestCase):
         self.orquestrador = MagicMock()
         self.tray = MagicMock()
         self.dashboard, self.despachar = MagicMock(), MagicMock()
-        return _funcao_do_willy(
-            "importar_perfil", config_mgr=self.cfg, snippet_mgr=self.snippets,
+        return _funcoes_do_willy(
+            "importar_perfil", "_aviso_pilula_modelo_desconhecido",
+            config_mgr=self.cfg, snippet_mgr=self.snippets,
             dashboard_save_settings=self.salvar, hotkey_orchestrator=self.orquestrador,
             tray_mgr=self.tray, dashboard=self.dashboard, safe_dispatch_ui=self.despachar,
-        )
+        )["importar_perfil"]
 
     def test_chave_ignorada_e_avisada_por_notificacao_do_windows(self):
         """A pílula "success" some em 900 ms e cortava o texto: o aviso vai pela bandeja."""
@@ -482,12 +483,13 @@ class TestImportNaUI(unittest.TestCase):
             # Simula ConfigManager.save_settings limpando modelo_llm_substituido ao receber SMART.
             self.cfg.modelo_llm_substituido = None
 
-        fn = _funcao_do_willy(
-            "importar_perfil", config_mgr=self.cfg, snippet_mgr=self.snippets,
+        fn = _funcoes_do_willy(
+            "importar_perfil", "_aviso_pilula_modelo_desconhecido",
+            config_mgr=self.cfg, snippet_mgr=self.snippets,
             dashboard_save_settings=_salvar_simulando_limpeza, hotkey_orchestrator=self.orquestrador,
             tray_mgr=self.tray, dashboard=self.dashboard, safe_dispatch_ui=self.despachar,
             atualizar_ui=ui,
-        )
+        )["importar_perfil"]
         self.assertIs(True, fn("perfil.json"))
         self.assertEqual("modelo-experimental-longo-999", self.cfg.modelo_llm_substituido)
         ui.assert_called_once()

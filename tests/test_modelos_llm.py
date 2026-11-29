@@ -131,6 +131,30 @@ class TestConfig(unittest.TestCase):
         self.assertEqual("modelo-externo-desconhecido", cfg.modelo_llm_substituido)
         self.assertIn("modelo-externo-desconhecido", err.getvalue())
 
+    def test_import_profile_sem_modelo_limpa_aviso_de_modelo_desconhecido_da_partida(self):
+        """J09: importar perfil sem GROQ_LLM_MODEL limpa aviso pendente de modelo desconhecido da partida."""
+        import json
+
+        self._env_com("modelo-fora-catalogo-99")
+        cfg = ConfigManager()
+        self.assertEqual("modelo-fora-catalogo-99", cfg.modelo_llm_substituido)
+
+        with tempfile.TemporaryDirectory() as td:
+            perfil = os.path.join(td, "perfil_sem_modelo.json")
+            with open(perfil, "w", encoding="utf-8") as f:
+                json.dump({"settings": {"OUTPUT_TONE": "formal"}}, f)
+            self.assertTrue(cfg.import_profile(perfil))
+        self.assertIsNone(cfg.modelo_llm_substituido)
+
+    def test_reload_com_modelo_valido_apos_desconhecido_limpa_aviso(self):
+        """J18: reload() com GROQ_LLM_MODEL válido após um desconhecido limpa modelo_llm_substituido."""
+        self._env_com("modelo-fora-catalogo-99")
+        cfg = ConfigManager()
+        self.assertEqual("modelo-fora-catalogo-99", cfg.modelo_llm_substituido)
+        # O reload inicial reescreveu o .env para SMART; recarregar agora deve limpar o aviso.
+        cfg.reload()
+        self.assertIsNone(cfg.modelo_llm_substituido)
+
     def test_aviso_pilula_modelo_desconhecido_trunca_em_45_chars_e_partida_chama_no_main(self):
         import ast
 

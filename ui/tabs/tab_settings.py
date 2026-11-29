@@ -1150,22 +1150,13 @@ class SettingsTab(ctk.CTkScrollableFrame):
 
     def _resumir_arquivo_perfil(self, caminho: str) -> dict[str, Any] | None:
         resumir = self.callbacks.get("on_summarize_profile")
-        if resumir:
-            try:
-                return resumir(caminho)
-            except Exception as e:  # noqa: BLE001 — Fronteira defensiva de resumo de perfil
-                print(f"[SettingsTab] Erro ao resumir perfil: {e}", file=sys.stderr)
-                return None
-        from core.storage.profile_manager import ProfileManager
-
-        class _CfgMinima:
-            outputs_dir = ""
-
-            @staticmethod
-            def chave_configurada() -> str:
-                return ""
-
-        return ProfileManager(_CfgMinima()).resumir_perfil(caminho)
+        if not resumir:
+            return None
+        try:
+            return resumir(caminho)
+        except Exception as e:  # noqa: BLE001 — Fronteira defensiva de resumo de perfil
+            print(f"[SettingsTab] Erro ao resumir perfil: {e}", file=sys.stderr)
+            return None
 
     def _importar_perfil_json(self):
         from tkinter import filedialog

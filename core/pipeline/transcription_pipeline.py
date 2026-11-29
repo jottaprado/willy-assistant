@@ -363,6 +363,10 @@ class PipelineResult:
     file_path: str | None = None
 
 
+# Duração na pílula do aviso verde de fallback 429 (alinhada a ui.overlays.pill.DURACAO_SUCESSO_AVISO_MS).
+DURACAO_AVISO_FALLBACK_429_MS = 2200
+
+
 @dataclass
 class _EstadoExecucao:
     """Estado transitório isolado por thread/execução do TranscriptionPipeline."""
@@ -504,10 +508,22 @@ class TranscriptionPipeline:
             # Sem o marcador, a próxima abertura tenta de novo.
             print(f"[Pipeline] Não consegui importar o áudio legado: {e!r}", file=sys.stderr)
 
-    def _notificar_ui(self, status: str, msg: str | None = None, *, por_cima: bool = False):
+    def _notificar_ui(
+        self,
+        status: str,
+        msg: str | None = None,
+        *,
+        por_cima: bool = False,
+        duracao_ms: int | None = None,
+    ):
         try:
+            kwargs: dict[str, Any] = {}
             if por_cima:
-                self.ui_notifier(status, msg, por_cima=True)
+                kwargs["por_cima"] = True
+            if duracao_ms is not None:
+                kwargs["duracao_ms"] = duracao_ms
+            if kwargs:
+                self.ui_notifier(status, msg, **kwargs)
             else:
                 self.ui_notifier(status, msg)
         except Exception as e:  # noqa: BLE001 — fronteira defensiva: callback ui_notifier externo
@@ -1147,14 +1163,14 @@ class TranscriptionPipeline:
                 if copiar_por_foco:
                     self._notificar_ui("success", aviso_da_copia)
                 elif msg_fallback_429:
-                    self._notificar_ui("success", msg_fallback_429)
+                    self._notificar_ui("success", msg_fallback_429, duracao_ms=DURACAO_AVISO_FALLBACK_429_MS)
                 else:
                     self._notificar_ui("success", "Copiado p/ Área de Transferência! 📋")
         else:
             if entregue:
                 self._tocar_som("success")
                 if msg_fallback_429:
-                    self._notificar_ui("success", msg_fallback_429)
+                    self._notificar_ui("success", msg_fallback_429, duracao_ms=DURACAO_AVISO_FALLBACK_429_MS)
                 elif auto_send:
                     self._notificar_ui("success", "Enviado com Enter! 🚀")
                 else:

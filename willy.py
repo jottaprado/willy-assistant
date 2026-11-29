@@ -213,21 +213,32 @@ def safe_dispatch_ui(func, *args, delay_ms: int = 0):
         _ui_queue.put((func, args, {}))
 
 
-def atualizar_ui(estado: str, msg: str = "", por_cima: bool = False):
+def atualizar_ui(estado: str, msg: str = "", por_cima: bool = False, duracao_ms: int | None = None):
     """Despacha atualizações visuais de forma segura para a thread da interface.
 
     `por_cima=True` para erro ou sucesso que não encerra a gravação em curso: a pílula volta
     ao "ouvindo" em vez de sumir (ver FloatingPill.show_state).
     """
     if pill:
-        safe_dispatch_ui(
-            pill.show_state,
-            estado,
-            msg,
-            audio_mgr.recording_mode,
-            config_mgr.refine_prompt,
-            por_cima,
-        )
+        if duracao_ms is None:
+            safe_dispatch_ui(
+                pill.show_state,
+                estado,
+                msg,
+                audio_mgr.recording_mode,
+                config_mgr.refine_prompt,
+                por_cima,
+            )
+        else:
+            safe_dispatch_ui(
+                pill.show_state,
+                estado,
+                msg,
+                audio_mgr.recording_mode,
+                config_mgr.refine_prompt,
+                por_cima,
+                duracao_ms,
+            )
 
 
 def _pipeline_on_caption(texto: str):
@@ -1492,9 +1503,7 @@ def importar_perfil(caminho: str) -> bool:
     if isinstance(modelo_substituido, str) and modelo_substituido.strip():
         aviso_ui = globals().get("atualizar_ui")
         if callable(aviso_ui):
-            nome = modelo_substituido.strip()
-            curto = nome if len(nome) <= 11 else nome[:10] + "…"
-            aviso_ui("warning", f"Modelo {curto} desconhecido: usando Smart")
+            aviso_ui("warning", _aviso_pilula_modelo_desconhecido(modelo_substituido))
     if config_mgr.chave_do_perfil_ignorada and tray_mgr:
         # Notificação do Windows, e não a pílula: o estado "success" some em 900 ms e corta o texto.
         tray_mgr.notify("Perfil restaurado", "A chave da Groq do perfil foi ignorada: a sua continua.")

@@ -478,6 +478,65 @@ class TestTabSettings(unittest.TestCase):
         tab._modal_importacao.btn_excluir.invoke()
         self.assertEqual(["C:/fake/vazio.json"], importado)
 
+    def test_importar_perfil_vocabulario_vazio_avisa_limpeza_e_sem_callback_falha(self):
+        """J06 e limpeza: vocabulary vazio avisa que limpa os termos atuais; sem on_summarize_profile falha sem modal."""
+        import json
+        import os
+        import tempfile
+
+        resumo_vocab_vazio = {
+            "settings_count": 0,
+            "chave_ignorada": False,
+            "vocabulary_count": 0,
+            "replacements": None,
+            "snippets_count": None,
+            "history_count": None,
+            "app_rules": None,
+        }
+        importado = []
+        tab = build_tab_settings(self.root, callbacks={
+            "on_summarize_profile": lambda _path: resumo_vocab_vazio,
+            "on_import_profile": lambda p: importado.append(p) or True,
+            "get_app_rules": list,
+        })
+        self.addCleanup(lambda: tab.winfo_exists() and tab.destroy())
+
+        with patch("tkinter.filedialog.askopenfilename", return_value="C:/fake/vocab_vazio.json"):
+            tab.importar_perfil_json()
+
+        modal = tab._modal_importacao
+        self.assertIsNotNone(modal)
+
+        def _textos(widget):
+            achados = []
+            if isinstance(widget, ctk.CTkLabel):
+                achados.append(widget.cget("text"))
+            for filho in widget.winfo_children():
+                achados.extend(_textos(filho))
+            return achados
+
+        corpo = "\n".join(_textos(modal))
+        self.assertIn("Vocabulário: vazio (limpa os termos atuais)", corpo)
+        self.assertNotIn("0 termo(s)", corpo)
+        modal.btn_cancelar.invoke()
+        self.assertEqual([], importado)
+
+        # Sem callback on_summarize_profile, não cai em stub local e falha sem abrir modal.
+        tab_sem_cb = build_tab_settings(self.root, callbacks={
+            "on_import_profile": lambda p: importado.append(p) or True,
+            "get_app_rules": list,
+        })
+        self.addCleanup(lambda: tab_sem_cb.winfo_exists() and tab_sem_cb.destroy())
+        with tempfile.TemporaryDirectory() as td:
+            arq = os.path.join(td, "perfil_real.json")
+            with open(arq, "w", encoding="utf-8") as f:
+                json.dump({"settings": {"OUTPUT_TONE": "formal"}}, f)
+            with patch("tkinter.filedialog.askopenfilename", return_value=arq):
+                tab_sem_cb.importar_perfil_json()
+        self.assertIsNone(getattr(tab_sem_cb, "_modal_importacao", None))
+        self.assertEqual([], importado)
+        self.assertIn("Falha", tab_sem_cb.btn_importar_perfil.cget("text"))
+
     def test_aviso_de_modelo_fora_do_catalogo_nos_ajustes(self):
         """Ajustes mostra aviso na seção Modelo LLM quando modelo_llm_substituido está preenchido e limpa ao salvar."""
         tab = build_tab_settings(self.root, callbacks={
