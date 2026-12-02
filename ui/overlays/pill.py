@@ -46,6 +46,8 @@ DURACAO_AVISO_MS = 3500
 DURACAO_INFO_MS = 1400
 DURACAO_ERRO_MS = 1800
 DURACAO_SUCESSO_MS = 900
+# Sucesso que traz aviso legível (ex.: troca de modelo por 429) precisa de tempo para leitura.
+DURACAO_SUCESSO_AVISO_MS = 2200
 # O clique copia o último texto de novo só sem gravação nem processamento por baixo, nos
 # estados de fim: "success" (colado) e "idle" (informação curta). Ouvindo ou processando, ou
 # um aviso por cima deles, copiava o texto do ditado ANTERIOR por cima do clipboard e trocava
@@ -880,7 +882,7 @@ class FloatingPill:
         return None
 
     def show_state(self, state: str, msg: str = "", mode: str = "transcribe", refine_enabled: bool = True,
-                   por_cima: bool = False) -> None:
+                   por_cima: bool = False, duracao_ms: int | None = None) -> None:
         """Exibe os estados visuais (ouvindo, processando, sucesso, cancelado, dormindo, acordando, offline_retry).
 
         `por_cima`: erro ou sucesso que não encerra o que está acontecendo (Ctrl+Alt+Z sem
@@ -928,8 +930,11 @@ class FloatingPill:
                 )
             self.canvas.itemconfig(self.text, text=visual["texto"], fill=visual["cor_texto"])
             self._mostrar_sem_foco()
-            if visual["duracao_ms"] is not None:
-                self._agendar_fim(visual["duracao_ms"])
+            duracao = visual["duracao_ms"]
+            if duracao is not None and duracao_ms is not None:
+                duracao = duracao_ms
+            if duracao is not None:
+                self._agendar_fim(duracao)
         except Exception as e:  # noqa: BLE001 — Fronteira defensiva de widget/Win32 na pílula
             print(f"[FloatingPill] Erro ao renderizar estado {state!r}: {e}", file=sys.stderr)
 

@@ -69,6 +69,83 @@ class TestAtualizarUi(unittest.TestCase):
         self.assertIs(False, args[-1])
         self.assertEqual("success", self.pill.current_state)
 
+    def test_atalho_durante_processamento_avisa_por_cima_sem_som_e_pilula_restaura_estado(self):
+        """Item 1.2: Atalho de gravação durante processamento mostra aviso por cima e volta ao mesmo processing."""
+        msg_proc = "Aguardando a cota da Groq (18 s)..."
+        self.pill.show_state("processing", msg_proc, "translate_es", True)
+        texto_proc_antes = self.pill.canvas.itemcget(self.pill.text, "text")
+
+        audio_mgr = create_autospec(AudioManager, instance=True)
+        audio_mgr.is_processing = True
+        audio_mgr.is_recording = False
+        audio_mgr.is_awake = True
+        audio_mgr.recording_mode = "translate_es"
+        config_mgr = create_autospec(ConfigManager, instance=True)
+        config_mgr.refine_prompt = True
+        config_mgr.groq_api_key = "gsk_ok"
+        som = create_autospec(SoundManager, instance=True)
+
+        atualizar = _funcao_do_willy(
+            "atualizar_ui", pill=self.pill, safe_dispatch_ui=lambda fn, *a: fn(*a),
+            audio_mgr=audio_mgr, config_mgr=config_mgr,
+        )
+        pronto = _funcao_do_willy(
+            "_pronto_para_gravar", audio_mgr=audio_mgr, config_mgr=config_mgr,
+            sound_mgr=som, atualizar_ui=atualizar,
+        )
+        on_voice = _funcao_do_willy(
+            "on_voice_hotkey", _pronto_para_gravar=pronto, audio_mgr=audio_mgr,
+        )
+        on_voice()
+        som.sound_error.assert_not_called()
+        audio_mgr.start_recording.assert_not_called()
+        self.assertTrue(audio_mgr.is_processing)
+        self.assertEqual("error", self.pill.current_state)
+        self.assertEqual("Aguarde o processo atual...", self.pill.canvas.itemcget(self.pill.text, "text"))
+        self.assertEqual(("processing", msg_proc, "translate_es", True), self.pill._persistente)
+
+        # Ao encerrar o aviso temporário, a pílula volta exatamente ao mesmo processing guardado.
+        self.pill._voltar(self.pill._persistente)
+        self.assertEqual("processing", self.pill.current_state)
+        self.assertEqual(("processing", msg_proc, "translate_es", True), self.pill._persistente)
+        self.assertEqual(texto_proc_antes, self.pill.canvas.itemcget(self.pill.text, "text"))
+
+    def test_sucesso_com_fallback_429_fica_mais_tempo_e_sucesso_comum_mantem_900ms(self):
+        """Rodada 2 item 2: aviso verde de fallback 429 dura >= DURACAO_ERRO_MS, sucesso comum segue 900 ms."""
+        from unittest.mock import patch
+
+        from ui.overlays.pill import DURACAO_ERRO_MS, DURACAO_SUCESSO_AVISO_MS, DURACAO_SUCESSO_MS
+        from ui.theme import FLUTUANTE_VERDE
+
+        self.assertGreaterEqual(DURACAO_SUCESSO_AVISO_MS, DURACAO_ERRO_MS)
+        self.assertEqual(900, DURACAO_SUCESSO_MS)
+
+        audio_mgr = create_autospec(AudioManager, instance=True)
+        audio_mgr.recording_mode = "transcribe"
+        config_mgr = create_autospec(ConfigManager, instance=True)
+        config_mgr.refine_prompt = True
+        atualizar = _funcao_do_willy(
+            "atualizar_ui", pill=self.pill, safe_dispatch_ui=lambda fn, *a: fn(*a),
+            audio_mgr=audio_mgr, config_mgr=config_mgr,
+        )
+
+        # Sucesso comum continua com 900 ms.
+        with patch.object(self.pill.root, "after", return_value="t1") as after_comum:
+            atualizar("success")
+        self.assertEqual("success", self.pill.current_state)
+        self.assertEqual(DURACAO_SUCESSO_MS, after_comum.call_args.args[0])
+        self.assertEqual(FLUTUANTE_VERDE, self.pill.canvas.itemcget(self.pill.text, "fill"))
+
+        # Aviso de fallback 429 mantém visual verde de sucesso e fica >= 1800 ms.
+        with patch.object(self.pill.root, "after", return_value="t2") as after_429:
+            atualizar("success", "Colado com Flash (limite no Smart)", duracao_ms=DURACAO_SUCESSO_AVISO_MS)
+        self.assertEqual("success", self.pill.current_state)
+        self.assertEqual("Colado com Flash (limite no Smart)", self.pill.canvas.itemcget(self.pill.text, "text"))
+        self.assertEqual(FLUTUANTE_VERDE, self.pill.canvas.itemcget(self.pill.text, "fill"))
+        self.assertEqual(FLUTUANTE_VERDE, self.pill.canvas.itemcget(self.pill.status_icon, "fill"))
+        self.assertEqual(DURACAO_SUCESSO_AVISO_MS, after_429.call_args.args[0])
+        self.assertGreaterEqual(after_429.call_args.args[0], DURACAO_ERRO_MS)
+
 
 class TestDesfazer(unittest.TestCase):
     def _desfazer(self, ultimo, falha=False, soltou=True):

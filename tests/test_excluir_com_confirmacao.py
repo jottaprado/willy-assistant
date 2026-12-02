@@ -11,9 +11,11 @@ from unittest.mock import MagicMock, patch
 import customtkinter as ctk
 
 from tests.willy_isolado import destruir_tk
+from ui.components.confirmacao import confirmar_exclusao
 from ui.tabs.tab_history import HistoryTab
 from ui.tabs.tab_templates import build_tab_templates
 from ui.tabs.tab_vocabulary import build_tab_vocabulary
+from ui.theme import APPLE_ACCENT, APPLE_DESTRUCTIVE
 
 
 def _botoes(widget, texto):
@@ -83,6 +85,30 @@ class TestTemplates(_BaseTk):
         modal_ret.confirmar()
         self.assertFalse(modal_ret.winfo_exists())
         self.excluir.assert_called_once_with("meu pix")
+
+    def test_modal_padrao_usa_cor_destrutiva_e_restaurar_nao(self):
+        """J17: confirmar_exclusao mantém APPLE_DESTRUCTIVE por padrão; destrutivo=False usa APPLE_ACCENT."""
+        aba = self._aba()
+        modal_del = aba.confirmar_excluir_snippet("meu pix")
+        self.assertEqual(APPLE_DESTRUCTIVE, modal_del.btn_excluir.cget("fg_color"))
+        modal_del.cancelar()
+
+        modal_padrao = confirmar_exclusao(self.root, "Excluir item", "Tem certeza?", lambda: None)
+        self.assertEqual(APPLE_DESTRUCTIVE, modal_padrao.btn_excluir.cget("fg_color"))
+        modal_padrao.cancelar()
+
+        modal_restaurar = confirmar_exclusao(
+            self.root,
+            "Restaurar Perfil",
+            "Resumo de teste",
+            lambda: None,
+            rotulo_confirmar="Restaurar",
+            destrutivo=False,
+            rolavel=True,
+        )
+        self.assertNotEqual(APPLE_DESTRUCTIVE, modal_restaurar.btn_excluir.cget("fg_color"))
+        self.assertEqual(APPLE_ACCENT, modal_restaurar.btn_excluir.cget("fg_color"))
+        modal_restaurar.cancelar()
 
 
 class TestSubstituicoes(_BaseTk):
