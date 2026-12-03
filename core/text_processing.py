@@ -810,7 +810,7 @@ class TextProcessor:
         # 5. Limpa pontuações órfãs ou duplas resultantes das remoções
         res = re.sub(r'([,;])\s*([,;])', r'\1', res)
         res = re.sub(r'\s+([.,:;?!])', r'\1', res)
-        res = re.sub(r'([.,:;?!])\s+', r'\1 ', res)
+        res = re.sub(r'([.,:;?!])[^\S\r\n]+', r'\1 ', res)
         res = re.sub(r'^[,\s;:-]+', '', res)
         res = re.sub(r'[ \t]+', ' ', res)
 

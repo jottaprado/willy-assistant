@@ -429,6 +429,60 @@ class TestReformatarNoCartao(_AbaDeHistorico):
         self.assertLessEqual(abs(tab._topo_da_rolagem() - topo), 2)
         self.root.withdraw()
 
+    def test_reformatar_com_fallback_429_avisa_no_toast_do_historico(self):
+        import groq
+        import httpx
+
+        from core import modelos_llm
+
+        item = self.store.save_history_item("texto tecnico sobre o servidor")[0]
+        servico = GroqService(api_key="gsk_teste", llm_model=modelos_llm.SMART)
+        cliente = MagicMock()
+        cliente.with_options.return_value = cliente
+        req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+        erro_429 = groq.RateLimitError("limite", response=httpx.Response(429, request=req), body=None)
+        resp_ok = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="Texto formal revisado."), finish_reason="stop")])
+        cliente.chat.completions.create.side_effect = [erro_429, resp_ok]
+        servico._client = cliente
+
+        def _reformatar_real(texto, acao):
+            servico.limpar_fallback_429()
+            return servico.refine_text(texto, enabled=True, tone=acao, estrito=True)
+
+        tab = self._aba(
+            on_reformat_text=_reformatar_real,
+            get_last_llm_fallback=servico.fallback_429_recente,
+        )
+        atrasos = []
+        safe_after_real = tab._safe_after
+
+        def _espiao_after(ms, fn):
+            atrasos.append(ms)
+            return safe_after_real(ms, fn)
+
+        with patch.object(tab, "_safe_after", side_effect=_espiao_after):
+            self._abrir_reformatar(tab)["Formal"].invoke()
+            self.assertTrue(_bombear(self.root, lambda: self._do_disco(item["id"])["text"] == "Texto formal revisado."))
+        self.assertIn("Reformatado com Flash (limite no Smart) e copiado", tab.lbl_toast.cget("text"))
+        self.assertTrue(any(ms >= 3000 for ms in atrasos), f"toast 429 deveria ficar >= 3000 ms: {atrasos}")
+
+        # Traducao para espanhol com fallback 429 tambem avisa no toast.
+        item2 = self.store.save_history_item("bom dia equipe tecnica")[-1]
+        resp_es = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="Buenos dias equipo tecnico."), finish_reason="stop")])
+        cliente.chat.completions.create.side_effect = [erro_429, resp_es]
+
+        def _traduzir_real(texto, acao):
+            servico.limpar_fallback_429()
+            return servico.translate_to_spanish(texto, estrito=True)
+
+        tab2 = self._aba(
+            on_reformat_text=_traduzir_real,
+            get_last_llm_fallback=servico.fallback_429_recente,
+        )
+        self._abrir_reformatar(tab2)["Traduzir para Espanhol (ES)"].invoke()
+        self.assertTrue(_bombear(self.root, lambda: self._do_disco(item2["id"])["text"] == "Buenos dias equipo tecnico."))
+        self.assertIn("Traduzido para o espanhol com Flash (limite no Smart) e copiado", tab2.lbl_toast.cget("text"))
+
 
 class TestSpotlightAlternaOOriginal(unittest.TestCase):
     @classmethod
@@ -558,6 +612,21 @@ class TestPosProcessamentoReformatarTexto(unittest.TestCase):
         reformatar, _ = self._carregar_reformatar(cfg, svc)
         self.assertEqual("Ou seja, check the Kubernetes pod status?", reformatar("texto", "translate"))
         self.assertEqual("Ou seja, revisa el estado de Kubernetes hoy?", reformatar("texto", "translate_es"))
+
+    def test_reformatar_texto_limpa_fallback_429_antes_de_chamar_llm(self):
+        cfg = MagicMock()
+        cfg.get_vocab_terms.return_value = []
+        cfg.processing_profile = "dev"
+        cfg.smart_paragraphing = True
+        cfg.load_replacements.return_value = {}
+        svc = MagicMock()
+        ordem = []
+        svc.limpar_fallback_429.side_effect = lambda: ordem.append("limpar")
+        svc.refine_text.side_effect = lambda *_a, **_k: (ordem.append("refine"), "Texto formal.")[1]
+
+        reformatar, _ = self._carregar_reformatar(cfg, svc)
+        self.assertEqual("Texto formal.", reformatar("texto simples", "formal"))
+        self.assertEqual(["limpar", "refine"], ordem)
 
 
 if __name__ == "__main__":

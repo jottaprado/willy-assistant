@@ -13,6 +13,7 @@ from typing import Any
 
 import customtkinter as ctk
 
+from core import modelos_llm
 from core.analytics.metrics import classificar_data_historico
 from core.storage.caminhos import caminho_local_absoluto
 from core.storage.history_store import HistoryStore
@@ -625,7 +626,7 @@ class HistoryTab(ctk.CTkFrame):
         if aviso:
             aviso(self.history_items)
 
-    def _mostrar_toast(self, mensagem: str, ok: bool = True):
+    def _mostrar_toast(self, mensagem: str, ok: bool = True, duracao_ms: int | None = None):
         """Exibe feedback temporário no rodapé. Falha (`ok=False`) vai sem o ✓ e fica mais tempo."""
         self._toast_atual += 1
         este = self._toast_atual
@@ -637,7 +638,8 @@ class HistoryTab(ctk.CTkFrame):
 
         self.lbl_toast.configure(text=f"✓ {mensagem}" if ok else mensagem,
                                  text_color=APPLE_ACCENT if ok else APPLE_DESTRUCTIVE)
-        self._safe_after(1600 if ok else 4000, _apagar)
+        espera = duracao_ms if duracao_ms is not None else (1600 if ok else 4000)
+        self._safe_after(espera, _apagar)
 
     def atualizar_lista_historico(self):
         """Atualiza a renderização dos cartões e os dados analíticos."""
@@ -1362,16 +1364,38 @@ class HistoryTab(ctk.CTkFrame):
         self._mostrar_progresso("Willy traduzindo..." if traducao else "Willy reformatando...")
         concluido = {"translate": "Traduzido para o inglês", "translate_es": "Traduzido para o espanhol"}.get(
             acao, "Reformatado")
+        ler_fallback = self.callbacks.get("get_last_llm_fallback")
+
+        def _trabalho():
+            texto_novo = reformatar(base, acao)
+            fb = None
+            if callable(ler_fallback):
+                try:
+                    fb = ler_fallback()
+                except Exception as e:  # noqa: BLE001 — Fronteira defensiva de leitura de fallback 429
+                    print(f"[HistoryTab] Erro ao ler fallback 429: {e}", file=sys.stderr)
+            return texto_novo, fb
 
         def _terminar(ok: bool, valor: Any):
             self._ia_em_andamento.discard(chave)
-            if not ok or not isinstance(valor, str) or not valor.strip():
+            if not ok or not isinstance(valor, tuple) or len(valor) != 2:
                 self._mostrar_toast("A IA não respondeu. O texto ficou como estava", ok=False)
                 return
-            self._aplicar_novo_texto(item, valor.strip(), acao if traducao else None, concluido,
-                                     preservar_raw=base)
+            texto_novo, fb = valor
+            if not isinstance(texto_novo, str) or not texto_novo.strip():
+                self._mostrar_toast("A IA não respondeu. O texto ficou como estava", ok=False)
+                return
+            concluido_msg = concluido
+            toast_ms = None
+            if isinstance(fb, tuple) and len(fb) == 2 and all(isinstance(x, str) and x for x in fb):
+                escolhido_nome = modelos_llm.nome_amigavel(fb[0])
+                usado_nome = modelos_llm.nome_amigavel(fb[1])
+                concluido_msg = f"{concluido} com {usado_nome} (limite no {escolhido_nome})"
+                toast_ms = 3500
+            self._aplicar_novo_texto(item, texto_novo.strip(), acao if traducao else None, concluido_msg,
+                                     preservar_raw=base, toast_duracao_ms=toast_ms)
 
-        _em_segundo_plano(self, lambda: reformatar(base, acao), _terminar)
+        _em_segundo_plano(self, _trabalho, _terminar)
 
     def _restaurar_original(self, item: dict[str, Any]):
         """Volta à fala antes da IA, sem chamar a IA. Uma tradução volta a ser ditado: o
@@ -1384,7 +1408,7 @@ class HistoryTab(ctk.CTkFrame):
 
     def _aplicar_novo_texto(self, item: dict[str, Any], novo_texto: str, novo_modo: str | None,
                             concluido: str, preservar_raw: str | None = None,
-                            copiar: bool = True) -> bool:
+                            copiar: bool = True, toast_duracao_ms: int | None = None) -> bool:
         """Grava o texto novo do item (HistoryStore.update_item_text, pelo id, sob o lock) e
         refaz a lista sem perder a rolagem, com o cartão dele aceso. `copiar`: o texto novo vai
         para o clipboard, pelo mesmo caminho do "Copiar". Devolve se gravou."""
@@ -1405,9 +1429,9 @@ class HistoryTab(ctk.CTkFrame):
         self.atualizar_lista_historico()
         self._avisar_que_o_historico_mudou()
         if not copiar:
-            self._mostrar_toast(concluido)
+            self._mostrar_toast(concluido, duracao_ms=toast_duracao_ms)
         elif self._copiar(novo_texto):
-            self._mostrar_toast(f"{concluido} e copiado")
+            self._mostrar_toast(f"{concluido} e copiado", duracao_ms=toast_duracao_ms)
         else:
             self._mostrar_toast(f"{concluido}, mas não copiei: o clipboard está ocupado", ok=False)
         return True

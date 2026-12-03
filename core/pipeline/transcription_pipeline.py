@@ -9,6 +9,7 @@ Desacopla o fluxo monolítico de transcrição em estágios coesos e testáveis:
 """
 
 import calendar
+import hashlib
 import io
 import json
 import os
@@ -254,7 +255,12 @@ class FilaDeAudioFalho:
         # Só apaga dentro da própria pasta: o caminho volta de fora como parâmetro.
         if os.path.dirname(os.path.abspath(caminho)) != os.path.abspath(self.pasta):
             return
-        for arquivo in (caminho, self._arquivo_de_blocos(caminho), caminho + ".entregue"):
+        for arquivo in (
+            caminho,
+            self._arquivo_de_blocos(caminho),
+            self._arquivo_de_traducao(caminho),
+            caminho + ".entregue",
+        ):
             try:
                 os.remove(arquivo)
             except FileNotFoundError:
@@ -267,6 +273,14 @@ class FilaDeAudioFalho:
     @staticmethod
     def _arquivo_de_blocos(caminho: str) -> str:
         return caminho + ".blocos.json"
+
+    @staticmethod
+    def _arquivo_de_traducao(caminho: str) -> str:
+        return caminho + ".traducao.json"
+
+    @staticmethod
+    def _hash_texto(texto: str) -> str:
+        return hashlib.sha256(texto.encode("utf-8")).hexdigest()
 
     def ler_blocos(self, caminho: str) -> dict[int, str]:
         try:
@@ -285,6 +299,37 @@ class FilaDeAudioFalho:
             _atomic_write_json(self._arquivo_de_blocos(caminho), {str(k): v for k, v in sorted(blocos.items())})
         except Exception as e:  # noqa: BLE001 — fronteira defensiva: escrita atômica de cache de blocos
             print(f"[Pipeline] Não consegui guardar os blocos já transcritos: {e!r}", file=sys.stderr)
+
+    def ler_traducao(self, caminho: str, texto_origem: str) -> dict[int, str]:
+        """Lê os pedaços já traduzidos de um item da fila, validando o SHA-256 do texto de origem."""
+        if not texto_origem:
+            return {}
+        try:
+            with open(self._arquivo_de_traducao(caminho), "r", encoding="utf-8") as f:
+                dados = json.load(f)
+            if not isinstance(dados, dict) or dados.get("sha256") != self._hash_texto(texto_origem):
+                return {}
+            pedacos = dados.get("pedacos")
+            if not isinstance(pedacos, dict):
+                return {}
+            return {int(k): v for k, v in pedacos.items() if isinstance(v, str) and v.strip()}
+        except (OSError, ValueError, TypeError, AttributeError):
+            return {}
+
+    def gravar_traducao(self, caminho: str, texto_origem: str, pedacos: dict[int, str]) -> None:
+        """Grava atomicamente os pedaços já traduzidos ao lado do item da fila."""
+        if not pedacos or not texto_origem or not os.path.exists(caminho):
+            return
+        validos = {str(k): v for k, v in sorted(pedacos.items()) if isinstance(v, str) and v.strip()}
+        if not validos:
+            return
+        try:
+            _atomic_write_json(
+                self._arquivo_de_traducao(caminho),
+                {"sha256": self._hash_texto(texto_origem), "pedacos": validos},
+            )
+        except Exception as e:  # noqa: BLE001 — fronteira defensiva: escrita atômica de cache de tradução
+            print(f"[Pipeline] Não consegui guardar os pedaços já traduzidos: {e!r}", file=sys.stderr)
 
     def marcar_entregue(self, caminho: str) -> None:
         """A transcrição deste item (reunião cuja ata falhou) já foi entregue uma vez."""
@@ -377,6 +422,7 @@ class _EstadoExecucao:
     motivo_sem_texto: str | None = None
     estado_do_motivo: str = "error"
     blocos: dict[int, str] = field(default_factory=dict)
+    pedacos_traducao: dict[int, str] = field(default_factory=dict)
     fallback_429: tuple[str, str] | None = None
 
 
@@ -484,6 +530,14 @@ class TranscriptionPipeline:
     @_blocos.setter
     def _blocos(self, valor: dict[int, str]) -> None:
         self._estado().blocos = valor
+
+    @property
+    def _pedacos_traducao(self) -> dict[int, str]:
+        return self._estado().pedacos_traducao
+
+    @_pedacos_traducao.setter
+    def _pedacos_traducao(self, valor: dict[int, str]) -> None:
+        self._estado().pedacos_traducao = valor
 
     @property
     def _fallback_429(self) -> tuple[str, str] | None:
@@ -796,12 +850,16 @@ class TranscriptionPipeline:
                 self._notificar_ui("processing", "Willy traduzindo para Espanhol...")
                 termos = self.config_mgr.get_vocab_terms()
                 termos_fixos = f"Termos da pessoa, que ficam como estão: {', '.join(termos)}" if termos else ""
+                ja_trad = self.fila.ler_traducao(context.retry_path, texto_bruto) if context.retry_path else {}
+                self._pedacos_traducao = dict(ja_trad)
                 try:
                     traduzido = self.groq_service.translate_to_spanish(
                         texto_bruto,
                         extra_context=termos_fixos,
                         estrito=True,
                         progress_callback=lambda msg: self._notificar_ui("processing", msg),
+                        ja_traduzidos=ja_trad,
+                        ao_traduzir=self._pedacos_traducao.__setitem__,
                     )
                     self._registrar_fallback_429()
                     return traduzido, auto_send
@@ -847,8 +905,10 @@ class TranscriptionPipeline:
                 git_context = ContextManager.get_git_context(app_title, app_exe)
                 combined = f"{context_instr}\n\n{git_context}".strip() if git_context else context_instr
                 try:
-                    return self.groq_service.generate_agent_prompt(
-                        texto_bruto, extra_context=combined, estrito=True), auto_send
+                    prompt_gerado = self.groq_service.generate_agent_prompt(
+                        texto_bruto, extra_context=combined, estrito=True)
+                    self._registrar_fallback_429()
+                    return prompt_gerado, auto_send
                 except FalhaDoLLM as falha:
                     self._falha_llm = falha
                     return falha.reserva, auto_send
@@ -882,7 +942,7 @@ class TranscriptionPipeline:
             if texto_bruto:
                 if self.config_mgr.clean_fillers:
                     texto_bruto = self._limpar_cacoetes(texto_bruto)
-                self._notificar_ui("processing", "Willy transformando seleção com IA... 🪄")
+                self._notificar_ui("processing", "Willy transformando seleção com IA...")
                 try:
                     transformado = self.groq_service.transform_text(base_text, texto_bruto, estrito=True)
                     self._registrar_fallback_429()
@@ -1036,7 +1096,7 @@ class TranscriptionPipeline:
                     # colava a própria frase do comando.
                     self._motivo_sem_texto = "Selecione um texto antes de transformar"
                     return "", "paste", auto_send_enter
-                self._notificar_ui("processing", "Willy transformando seleção com IA... 🪄")
+                self._notificar_ui("processing", "Willy transformando seleção com IA...")
                 try:
                     transf_res = self.groq_service.transform_text(sel_text, transf_inst, estrito=True)
                     self._registrar_fallback_429()
@@ -1310,6 +1370,8 @@ class TranscriptionPipeline:
                     if not privado:
                         # Reunião que caiu no meio: os blocos já transcritos ficam ao lado do item.
                         self.fila.gravar_blocos(item, self._blocos)
+                        if self._texto_cru:
+                            self.fila.gravar_traducao(item, self._texto_cru, self._pedacos_traducao)
             else:
                 # O mesmo áudio não passa (413, 403, bug nosso): fica a cópia avulsa, fora da
                 # fila, que a pílula não oferece reenviar.

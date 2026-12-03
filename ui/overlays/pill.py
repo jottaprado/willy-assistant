@@ -684,7 +684,7 @@ class FloatingPill:
                 "cor_barras": None,
                 "icone": icone,
                 "cor_icone": FLUTUANTE_LARANJA,
-                "texto": texto_proc,
+                "texto": (msg or "").strip() or texto_proc,
                 "cor_texto": FLUTUANTE_AMARELO,
                 "duracao_ms": None,
             }

@@ -480,6 +480,47 @@ class TestAvisoFallback429(unittest.TestCase):
         self.assertEqual(recusa_educada, out)
         self.assertEqual((modelos_llm.SMART, modelos_llm.CODER), servico.fallback_429_recente())
 
+    def test_generate_agent_prompt_registra_fallback_429_e_pipeline_avisa_na_pilula(self):
+        from core.pipeline import PipelineContext
+        from core.pipeline.transcription_pipeline import DURACAO_AVISO_FALLBACK_429_MS
+        from tests.test_fila_audio_falho import _Pipeline
+        from tests.test_velocidade_medida import _wav
+
+        missao = "/goal \"Auditar logs de rede\"\n\n1. FASE 1 (ANALISE): inspecionar timeouts e metricas."
+        servico, _ = _servico([_http(groq.RateLimitError, 429), _resposta(missao)], modelo=modelos_llm.SMART)
+        h = _Pipeline()
+        h.setUp()
+        self.addCleanup(h.tearDown)
+        eventos = []
+        h.pipeline.ui_notifier = lambda st, msg=None, **kw: eventos.append((st, msg, kw))
+        h.groq_service = servico
+        h.pipeline.groq_service = servico
+
+        with patch.object(servico, "transcribe", return_value="crie uma missao para auditar logs de rede"), \
+                patch("core.pipeline.transcription_pipeline.ContextManager.get_git_context", return_value=""):
+            res = h.pipeline.process(PipelineContext(
+                wav_bytes=_wav(2.0), modo="prompt", app_context=("code.exe", "editor", "general"),
+            ))
+        self.assertTrue(res.success)
+        self.assertEqual((modelos_llm.SMART, modelos_llm.FLASH), servico.fallback_429_recente())
+        self.assertEqual("success", eventos[-1][0])
+        self.assertEqual("Colado com Flash (limite no Smart)", eventos[-1][1])
+        self.assertEqual(DURACAO_AVISO_FALLBACK_429_MS, eventos[-1][2].get("duracao_ms"))
+
+        # Controle 1: recusa sem 429 caindo no CODER nao registra fallback_429.
+        svc_rec, _ = _servico(
+            [_resposta("Desculpe, mas não posso ajudar com isso."), _resposta("I'm sorry, I can't assist."), _resposta(missao)],
+            modelo=modelos_llm.SMART,
+        )
+        self.assertEqual(missao, svc_rec.generate_agent_prompt("auditar logs", estrito=True))
+        self.assertIsNone(svc_rec.fallback_429_recente())
+
+        # Controle 2: sucesso direto no modelo escolhido limpa fallback_429 anterior da mesma thread.
+        svc_ok, _ = _servico([_resposta(missao)], modelo=modelos_llm.SMART)
+        svc_ok._local.fallback_429 = (modelos_llm.SMART, modelos_llm.FLASH)
+        self.assertEqual(missao, svc_ok.generate_agent_prompt("auditar logs", estrito=True))
+        self.assertIsNone(svc_ok.fallback_429_recente())
+
 
 if __name__ == "__main__":
     unittest.main()

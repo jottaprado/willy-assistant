@@ -780,6 +780,19 @@ class TestRecusaDoLLMNaoSubstituiDitado(unittest.TestCase):
         with self.assertRaises(groq.RateLimitError):
             servico_prompt.generate_agent_prompt(self.PROMPT_DITADO_1, estrito=True)
 
+    def test_refine_text_instrui_dois_pontos_contextual(self):
+        from core.text_processing import TextProcessor
+
+        servico, cliente = self._servico([_resposta("Aviso: verifique o cabo de rede.")])
+        saida = servico.refine_text("Aviso 2 pontos verifique o cabo de rede.", estrito=True)
+        self.assertEqual("Aviso: verifique o cabo de rede.", saida)
+        sistema = cliente.chat.completions.create.call_args.kwargs["messages"][0]["content"]
+        self.assertIn("2 pontos", sistema)
+        self.assertIn("contexto", sistema.lower())
+        self.assertIn("':'", sistema)
+        # Controle deterministico: sem LLM, "ganhei 2 pontos" permanece numero.
+        self.assertEqual("Ganhei 2 pontos", TextProcessor.apply_voice_commands("ganhei 2 pontos"))
+
 
 if __name__ == "__main__":
     unittest.main()

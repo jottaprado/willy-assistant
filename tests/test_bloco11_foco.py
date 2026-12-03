@@ -363,7 +363,7 @@ class TestEntregaNaJanelaAlvo(unittest.TestCase):
         self.pipeline = TranscriptionPipeline(
             groq_service=self.groq, config_mgr=self.config, audio_mgr=MagicMock(is_processing=False),
             injector=self.injector, sound_mgr=MagicMock(), snippet_mgr=snippet, tts_mgr=MagicMock(),
-            ui_notifier=lambda st, msg=None: self.ui.append((st, msg)),
+            ui_notifier=lambda st, msg=None, **_k: self.ui.append((st, msg)),
             failed_audio_path=os.path.join(self.tmp, "avulso.wav"), user_data_dir=self.tmp)
         self.frente, self.existem, self.foco_aceito, self.fixada, self.no_willy = OUTRO, {APP, OUTRO}, True, None, False
         self.no_shell = False

@@ -132,6 +132,59 @@ class TestLarguraAcompanhaAMensagem(_BasePilula):
         self.assertEqual(340, largura_para("ok"))
         self.assertEqual(520, largura_para("x" * 200))
 
+    def test_processing_exibe_mensagem_de_progresso_e_alarga_pilula(self):
+        msg_cota = "Aguardando a cota da Groq (40 s)..."
+        self.pill.show_state("processing", msg_cota, mode="translate_es", refine_enabled=True)
+        self.assertEqual(msg_cota, self._texto())
+        self.assertEqual(largura_para(msg_cota), self.pill.width)
+
+        msg_bloco = "Arquivo grande detectado (> 22MB). Fatiando áudio em blocos..."
+        self.pill.show_state("processing", msg_bloco, mode="transcribe", refine_enabled=True)
+        self.assertEqual(msg_bloco, self._texto())
+        self.assertEqual(largura_para(msg_bloco), self.pill.width)
+        self.assertGreater(self.pill.width, LARGURA_MIN)
+
+        # Sem msg (ou apenas espacos), volta ao rotulo padrao do modo.
+        self.pill.show_state("processing", "", mode="translate_es", refine_enabled=True)
+        self.assertEqual("Willy traduzindo para Espanhol...", self._texto())
+        self.pill.show_state("processing", "   ", mode="transcribe", refine_enabled=False)
+        self.assertEqual("Willy transcrevendo...", self._texto())
+
+    def test_processing_transform_nao_duplica_emoji_varinha(self):
+        from core.pipeline import PipelineContext
+        from tests.test_fila_audio_falho import _Pipeline
+        from tests.test_velocidade_medida import _wav
+
+        h = _Pipeline()
+        h.setUp()
+        self.addCleanup(h.tearDown)
+        h.groq_service.transcribe.return_value = "deixe mais conciso"
+        h.groq_service.transform_text.return_value = "Texto conciso."
+        h.pipeline.process(PipelineContext(
+            wav_bytes=_wav(1.0), modo="transform", selected_text="Texto longo para resumir.",
+            app_context=("code.exe", "editor", "general"),
+        ))
+        msgs_proc = [msg for st, msg in h.ui if st == "processing" and msg]
+        self.assertIn("Willy transformando seleção com IA...", msgs_proc)
+        for m in msgs_proc:
+            self.assertNotIn("🪄", m)
+
+        # Tambem na transformacao por comando de voz dentro do ditado.
+        h2 = _Pipeline()
+        h2.setUp()
+        self.addCleanup(h2.tearDown)
+        h2.groq_service.transcribe.return_value = "Willy, resuma este texto"
+        h2.groq_service.transform_text.return_value = "Resumo pronto."
+        with patch.object(ActionManager, "get_selected_text", return_value="Texto base do relatorio."):
+            h2.pipeline.process(PipelineContext(
+                wav_bytes=_wav(1.0), modo="transcribe",
+                app_context=("code.exe", "editor", "general"),
+            ))
+        msgs_proc_voz = [msg for st, msg in h2.ui if st == "processing" and msg]
+        self.assertIn("Willy transformando seleção com IA...", msgs_proc_voz)
+        for m in msgs_proc_voz:
+            self.assertNotIn("🪄", m)
+
 
 class TestOverlaysMonitorEErros(_BasePilula):
     def test_monitorinfo_compartilhado_e_teleprompter_no_monitor_ativo(self):

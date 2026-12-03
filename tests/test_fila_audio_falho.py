@@ -211,7 +211,7 @@ class _Pipeline(unittest.TestCase):
         self.pipeline = TranscriptionPipeline(
             groq_service=self.groq_service, config_mgr=config, audio_mgr=self.audio_mgr,
             injector=self.injector, sound_mgr=MagicMock(), snippet_mgr=snippet, tts_mgr=MagicMock(),
-            ui_notifier=lambda st, msg=None: self.ui.append((st, msg)),
+            ui_notifier=lambda st, msg=None, **_k: self.ui.append((st, msg)),
             failed_audio_path=self.avulso, user_data_dir=self.tmp,
         )
         self.fila = self.pipeline.fila

@@ -1597,6 +1597,7 @@ def reformatar_texto(texto: str, acao: str) -> str:
     """
     from core.text_processing import TextProcessor
 
+    groq_service.limpar_fallback_429()
     termos = config_mgr.get_vocab_terms()
     termos_fixos = f"Termos da pessoa, que ficam como estão: {', '.join(termos)}" if termos else ""
     if acao == "translate":
@@ -1757,6 +1758,7 @@ def main():
         "on_transcribe_file": transcrever_arquivo_em_segundo_plano,
         "on_reuse_text": reusar_no_app_anterior,
         "on_reformat_text": reformatar_texto,
+        "get_last_llm_fallback": groq_service.fallback_429_recente,
         "on_learn_correction": config_mgr.learn_correction,
         "get_app_rules": config_mgr.get_app_context_rules,
         "on_save_app_rules": config_mgr.save_app_context_rules,

@@ -441,6 +441,29 @@ class TestDistSemOCaminhoDaMaquina(unittest.TestCase):
         self.assertLess(confere, fonte.find("_limpar_instalacao(local_app_dir)"))
 
 
+class TestTravaPython312(unittest.TestCase):
+    def test_trava_exige_python_312(self):
+        conferir = _funcao_do_build("_conferir_python_312")
+        # Aceita qualquer patch de Python 3.12.
+        conferir((3, 12, 0))
+        conferir((3, 12, 10))
+        for invalida in ((3, 13, 0), (3, 11, 9), (4, 0, 0)):
+            with self.subTest(versao=invalida), self.assertRaises(SystemExit) as erro:
+                conferir(invalida)
+            msg = str(erro.exception)
+            self.assertIn("3.12", msg)
+            self.assertIn(f"{invalida[0]}.{invalida[1]}", msg)
+
+    def test_build_confere_python_312_antes_de_limpar_ou_compilar(self):
+        fonte = _ler("build_installer.py")
+        chamada = fonte.find("_conferir_python_312()")
+        limpeza = fonte.find("shutil.rmtree(build_dir)")
+        compila = fonte.find("subprocess.run(pyinstaller_cmd")
+        self.assertNotEqual(-1, chamada, "build_installer.py precisa chamar _conferir_python_312()")
+        self.assertLess(chamada, limpeza)
+        self.assertLess(chamada, compila)
+
+
 
 if __name__ == "__main__":
     unittest.main()

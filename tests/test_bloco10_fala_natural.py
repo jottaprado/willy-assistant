@@ -87,7 +87,7 @@ class TestGaguejoDeQualquerPalavra(_Casos):
             ("Comprei maçã, maçã verde e banana.",) * 2,
             ("Café, café com leite e suco.",) * 2,
             # A quebra de linha separa itens: a lista ditada perdia a linha do "leite".
-            ("Compras:\nleite\nleite condensado\npão", "Compras: leite\nLeite condensado\nPão"),
+            ("Compras:\nleite\nleite condensado\npão", "Compras:\nLeite\nLeite condensado\nPão"),
             ("Anotei A, B, B e C.",) * 2,
             ("Bora Bora é lindo.",) * 2,
             ("Walla Walla fica longe.",) * 2,
@@ -225,7 +225,7 @@ class TestGaguejoDeQualquerPalavra(_Casos):
             ("Ontem eu, Liguei, Liguei pro cliente.", "Ontem eu, Liguei pro cliente."),
             ("So, We, We need to go.", "So, We need to go."),
             # A vírgula no fim da linha de antes não é a pausa do Whisper: a maiúscula é a da linha.
-            ("Moro em Londrina,\nCuritiba, Curitiba é fria.", "Moro em Londrina, Curitiba, Curitiba é fria."),
+            ("Moro em Londrina,\nCuritiba, Curitiba é fria.", "Moro em Londrina,\nCuritiba, Curitiba é fria."),
             ("I mean, The, The problem is here.", "I mean, The problem is here."),
             # O preço do "Gostei, Gostei.": com a maiúscula do Whisper, a repetida do fim sai.
             ("Quem sabe, Sabe.", "Quem sabe."),
@@ -500,7 +500,7 @@ class TestRetratacaoDita(_Casos):
              "Ficou tudo pronto. Tá ótimo."),
             # A repetição na linha de baixo não junta as linhas: a de cima fica.
             ("Comprei pão e\nE... Esquece isso. Fiquei.", "Comprei pão e\nFiquei."),
-            ("Comprei pão e...\nE... Esquece isso. Fiquei.", "Comprei pão e... Fiquei."),
+            ("Comprei pão e...\nE... Esquece isso. Fiquei.", "Comprei pão e...\nFiquei."),
             # Nem a hesitação só com espaço na linha de baixo (juiz do Bloco 10, 10ª rodada): igual à main.
             ("Comprei pão e\nhum... Esquece isso. Fiquei.", "Comprei pão e\nHum... Esquece isso. Fiquei."),
             ("Lista: leite e\ntipo... Esquece isso. Ovos.", "Lista: leite e\nTipo... Esquece isso. Ovos."),
@@ -522,7 +522,7 @@ class TestRetratacaoDita(_Casos):
     def test_titulo_com_quebra_de_linha_fecha_a_frase(self):
         # Juiz do Bloco 10, 7ª rodada: o ponto do título não fechava a frase nem com a quebra de linha
         # depois, e "Liguei pro Dr..." saía junto.
-        self._conferir([("Liguei pro Dr...\nVou... Esquece isso. Ele ligou.", "Liguei pro Dr... Ele ligou.")])
+        self._conferir([("Liguei pro Dr...\nVou... Esquece isso. Ele ligou.", "Liguei pro Dr...\nEle ligou.")])
 
     def test_dois_pontos_depois_do_titulo_fecham_a_frase(self):
         # Só o ponto de um título não fecha a frase: os dois-pontos depois dele, sim.
@@ -629,7 +629,7 @@ class TestMaiusculaDepoisDaVirgula(_Casos):
         # linha como começo da frase deixava o gaguejo e o fragmento mais agressivos no começo da
         # linha; ele saiu, e fica como na main.
         self._conferir([
-            ("Compras:\nLeite, Leite condensado\nPão", "Compras: Leite, Leite condensado\nPão"),
+            ("Compras:\nLeite, Leite condensado\nPão", "Compras:\nLeite, Leite condensado\nPão"),
             ("Ontem\nO, o carro quebrou.",) * 2,
             ("Primeira linha sem ponto\nRoberto, Me parece bom.",) * 2,
         ])
@@ -909,6 +909,31 @@ class TestFatiamentoEmTodosOsModos(_Fatiado):
         self._rodar("transcribe")
         self.assertEqual([], self.fila.itens())
         self.assertEqual([], [n for n in os.listdir(self.tmp) if n.endswith(".json")])
+
+
+class TestQuebraDeLinhaAposPontuacao(_Fatiado):
+    def test_ponto_nova_linha_na_cadeia_do_ditado_com_limpeza_ligada(self):
+        limite = patch.object(tp, "_LIMITE_SEM_FATIAR", len(self.wav))
+        limite.start()
+        self.addCleanup(limite.stop)
+        self.config.clean_fillers = True
+        self.config.refine_prompt = False
+        self.groq.transcribe.return_value = "primeira frase ponto nova linha segunda frase"
+        self.assertTrue(self._rodar("transcribe").success)
+        self.assertEqual("Primeira frase.\nSegunda frase", self.injector.paste_text.call_args.args[0])
+
+    def test_pontuacoes_preservam_quebra_de_linha_e_normalizam_espacos_horizontais(self):
+        def cadeia(s):
+            return limpar(TextProcessor.apply_voice_commands(s))
+
+        self.assertEqual("Primeira frase.\nSegunda frase", cadeia("primeira frase ponto nova linha segunda frase"))
+        self.assertEqual("Teste:\nItem um", cadeia("teste dois pontos nova linha item um"))
+        self.assertEqual("Pergunta?\nResposta", limpar("Pergunta?\nresposta"))
+        self.assertEqual("Aviso!\nOutro item", limpar("Aviso!\noutro item"))
+        self.assertEqual("Linha um,\nLinha dois", limpar("Linha um,\nlinha dois"))
+        self.assertEqual("Frase um. Dois espacos", limpar("Frase um.\t   dois espacos"))
+        self.assertEqual("Frase um. Dois espacos", limpar("Frase um.\xa0dois espacos"))
+        self.assertEqual("Fica assim.", limpar("Eu vou ter que... Esquece isso.\nFica assim."))
 
 
 if __name__ == "__main__":
