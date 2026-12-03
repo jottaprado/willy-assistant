@@ -1,0 +1,10 @@
+*.py text eol=crlf
+*.md text eol=crlf
+*.iss text eol=crlf
+*.spec text eol=crlf
+*.txt text eol=crlf
+*.yml text eol=crlf
+*.json text eol=crlf
+*.bat text eol=crlf
+*.toml text eol=crlf
+.env.template text eol=crlf
