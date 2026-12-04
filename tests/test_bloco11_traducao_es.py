@@ -170,6 +170,39 @@ class TestTraduzirParaEspanhol(_BaseServico):
             self.servico.translate_to_spanish(texto, estrito=True)
         self.assertEqual(texto, falha.exception.reserva)
 
+    def test_checkpoint_pula_pedacos_ja_traduzidos_e_notifica_ao_traduzir(self):
+        texto = ("Primeiro bloco tecnico do relatorio. " * 3).strip() + "\n\n" + (
+            "Segundo bloco tecnico do relatorio. " * 3).strip() + "\n\n" + (
+            "Terceiro bloco tecnico do relatorio. " * 3).strip()
+        with patch.object(GroqService, "PEDACO_DA_TRADUCAO", 120):
+            pedacos = _pedacos_da_traducao(texto, 120)
+            self.assertEqual(3, len(pedacos))
+            self.cliente.chat.completions.create.side_effect = lambda **kw: _resposta(
+                "ES:" + kw["messages"][1]["content"])
+            gravados = {}
+            saida = self.servico.translate_to_spanish(
+                texto, estrito=True,
+                ja_traduzidos={0: "CACHE_0", 1: "   "},
+                ao_traduzir=gravados.__setitem__,
+            )
+        pedidos = self._pedidos()
+        self.assertEqual(2, len(pedidos), "pedaco 0 veio do cache; pedaco 1 vazio deve ser traduzido")
+        self.assertEqual({1, 2}, set(gravados.keys()))
+        self.assertTrue(saida.startswith("CACHE_0" + pedacos[0][1] + "ES:"))
+        self.assertIn("ES:" + pedacos[2][0], saida)
+
+    def test_translate_to_english_repassa_ja_traduzidos_e_ao_traduzir(self):
+        texto = "Bloco um curto.\n\nBloco dois curto."
+        with patch.object(GroqService, "PEDACO_DA_TRADUCAO", 20):
+            self.cliente.chat.completions.create.side_effect = [_resposta("Block two.")]
+            salvos = {}
+            saida = self.servico.translate_to_english(
+                texto, estrito=True, ja_traduzidos={0: "Block one."}, ao_traduzir=salvos.__setitem__,
+            )
+        self.assertEqual("Block one.\n\nBlock two.", saida)
+        self.assertEqual({1: "Block two."}, salvos)
+        self.assertEqual(1, len(self._pedidos()))
+
 
 class TestPedacosDaTraducao(unittest.TestCase):
     def test_curto_fica_inteiro(self):
@@ -219,7 +252,7 @@ class _Pipeline(unittest.TestCase):
         self.pipeline = TranscriptionPipeline(
             groq_service=self.groq, config_mgr=self.config, audio_mgr=MagicMock(is_processing=False),
             injector=self.injector, sound_mgr=MagicMock(), snippet_mgr=snippet, tts_mgr=MagicMock(),
-            ui_notifier=lambda st, msg=None: self.ui.append((st, msg)),
+            ui_notifier=lambda st, msg=None, **_k: self.ui.append((st, msg)),
             failed_audio_path=os.path.join(self.tmp, "last_failed_audio.wav"), user_data_dir=self.tmp,
         )
         # Fora do Willy e do shell: o foco não está numa janela dele (o teste roda num terminal).
@@ -383,6 +416,101 @@ class TestPipelineTraduzES(_Pipeline):
             ],
             processando,
         )
+
+    def test_traducao_longa_guarda_checkpoint_e_reenvio_traduz_so_o_restante(self):
+        texto_longo = (
+            "Primeiro paragrafo do resumo tecnico do servidor.\n\n"
+            "Segundo paragrafo com metricas de latencia e memoria.\n\n"
+            "Terceiro paragrafo com plano de verificacao final."
+        )
+        self.config.clean_fillers = False
+        self.groq.transcribe.return_value = texto_longo
+
+        servico_real = GroqService(api_key="gsk_teste", llm_model=modelos_llm.SMART)
+        cliente = MagicMock()
+        cliente.with_options.return_value = cliente
+        erro_503 = _erro_groq(groq.InternalServerError, 503)
+        # 1a passagem: pedaco 0 traduz, pedaco 1 falha com 503 em todos os modelos de reserva.
+        cliente.chat.completions.create.side_effect = [
+            _resposta("Primer parrafo tecnico."),
+            erro_503,
+            erro_503,
+        ]
+        servico_real._client = cliente
+        self.groq.translate_to_spanish.side_effect = servico_real.translate_to_spanish
+
+        with patch.object(GroqService, "PEDACO_DA_TRADUCAO", 60):
+            res_falha = self._rodar(b"RIFFlongo-es")
+            self.assertFalse(res_falha.success)
+            caminho, modo = self.pipeline.fila.mais_recente()
+            self.assertEqual("translate_es", modo)
+            arq_trad = self.pipeline.fila._arquivo_de_traducao(caminho)
+            self.assertTrue(os.path.exists(arq_trad))
+            self.assertEqual({0: "Primer parrafo tecnico."}, self.pipeline.fila.ler_traducao(caminho, texto_longo))
+
+            # Reenvio: nao chama Whisper e traduz apenas pedacos 1 e 2.
+            self.groq.transcribe.side_effect = AssertionError("Whisper nao deve rodar no reenvio")
+            cliente.chat.completions.create.reset_mock()
+            cliente.chat.completions.create.side_effect = [
+                _resposta("Segundo parrafo tecnico."),
+                _resposta("Tercer parrafo tecnico."),
+            ]
+            res_ok = self._rodar(b"RIFFlongo-es", retry_path=caminho)
+
+        self.assertTrue(res_ok.success)
+        self.assertEqual(2, cliente.chat.completions.create.call_count)
+        self.assertEqual(
+            "Primer parrafo tecnico.\n\nSegundo parrafo tecnico.\n\nTercer parrafo tecnico.",
+            self._colado(),
+        )
+        self.assertEqual([], self.pipeline.fila.itens())
+        self.assertFalse(os.path.exists(arq_trad))
+        self.assertFalse(os.path.exists(caminho + ".blocos.json"))
+
+    def test_checkpoint_traducao_invalida_com_hash_divergente_ou_corrompido(self):
+        caminho = self.pipeline.fila.guardar(b"RIFFhash", "translate_es")
+        self.pipeline.fila.gravar_traducao(caminho, "Texto original A", {0: "Traduccion A"})
+        self.assertEqual({0: "Traduccion A"}, self.pipeline.fila.ler_traducao(caminho, "Texto original A"))
+        self.assertEqual({}, self.pipeline.fila.ler_traducao(caminho, "Texto original B"))
+
+        arq_trad = self.pipeline.fila._arquivo_de_traducao(caminho)
+        with open(arq_trad, "w", encoding="utf-8") as f:
+            f.write("{json quebrado")
+        self.assertEqual({}, self.pipeline.fila.ler_traducao(caminho, "Texto original A"))
+
+        self.pipeline.fila.remover(caminho)
+        self.assertFalse(os.path.exists(arq_trad))
+        # Sem o .wav na fila, nao cria arquivo orfao.
+        self.pipeline.fila.gravar_traducao(caminho, "Texto original A", {0: "Traduccion A"})
+        self.assertFalse(os.path.exists(arq_trad))
+
+    def test_modo_privado_nao_grava_checkpoint_de_traducao(self):
+        texto_longo = (
+            "Primeiro paragrafo do resumo tecnico do servidor.\n\n"
+            "Segundo paragrafo com metricas de latencia e memoria."
+        )
+        self.config.clean_fillers = False
+        self.groq.transcribe.return_value = texto_longo
+        servico_real = GroqService(api_key="gsk_teste", llm_model=modelos_llm.SMART)
+        cliente = MagicMock()
+        cliente.with_options.return_value = cliente
+        erro_503 = _erro_groq(groq.InternalServerError, 503)
+        servico_real._client = cliente
+        self.groq.translate_to_spanish.side_effect = servico_real.translate_to_spanish
+
+        # Item ja salvo antes de ligar o modo privado nao pode ganhar .traducao.json no reenvio privado.
+        caminho = self.pipeline.fila.guardar(b"RIFFpriv-trad", "translate_es")
+        self.config.private_mode = True
+        cliente.chat.completions.create.side_effect = [
+            _resposta("Primer parrafo privado."),
+            erro_503,
+            erro_503,
+        ]
+        with patch.object(GroqService, "PEDACO_DA_TRADUCAO", 60):
+            res = self._rodar(b"RIFFpriv-trad", retry_path=caminho)
+        self.assertFalse(res.success)
+        self.assertFalse(os.path.exists(self.pipeline.fila._arquivo_de_traducao(caminho)))
+        self.assertEqual({}, self.pipeline.fila.ler_traducao(caminho, texto_longo))
 
 
 class TestFilaComOModoNovo(unittest.TestCase):

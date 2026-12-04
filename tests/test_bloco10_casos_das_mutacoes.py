@@ -173,7 +173,7 @@ CASOS = (
     ('Ele disse “Marcelo, Me manda o arquivo”.', 'Ele disse “Marcelo, Me manda o arquivo”.'),
     ('Ele disse (Marcelo, Me manda o arquivo).', 'Ele disse (Marcelo, Me manda o arquivo).'),
     ('Bom dia. Marcelo, Me manda o arquivo.', 'Bom dia. Marcelo, me manda o arquivo.'),
-    ('Primeira linha.\nRoberto, Me parece bom.', 'Primeira linha. Roberto, me parece bom.'),
+    ('Primeira linha.\nRoberto, Me parece bom.', 'Primeira linha.\nRoberto, me parece bom.'),
     ('. Roberto, Me parece bom.', '. Roberto, me parece bom.'),
     ('Tudo bem? Marcelo, Me manda o arquivo.', 'Tudo bem? Marcelo, me manda o arquivo.'),
     ('Que legal! Marcelo, Me manda o arquivo.', 'Que legal! Marcelo, me manda o arquivo.'),

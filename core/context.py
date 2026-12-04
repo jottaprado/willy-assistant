@@ -5,9 +5,12 @@ diretrizes contextuais automáticas para o reconhecimento de voz e refinamento d
 """
 
 import ctypes
+import json
 import os
+import re
 import sys
 import time
+import urllib.parse
 from collections.abc import Iterable
 from ctypes import wintypes
 from typing import Any
@@ -114,6 +117,203 @@ APP_CATEGORY_MAP = {
     "opera.exe": ContextCategory.BROWSER,
 }
 
+# Timeout padrão por chamada subprocess ao git (0,4 s) para não travar o Arquiteto de Prompts.
+GIT_TIMEOUT_S = 0.4
+
+# Arquivos de estado recente (somente leitura) dos editores cujo título traz só o nome da pasta.
+_EDITOR_STORAGE_SUBPATHS: dict[str, tuple[str, ...]] = {
+    "code.exe": ("Code", "User", "globalStorage", "storage.json"),
+    "code - insiders.exe": ("Code - Insiders", "User", "globalStorage", "storage.json"),
+    "cursor.exe": ("Cursor", "User", "globalStorage", "storage.json"),
+}
+_NOMES_DE_EDITOR = frozenset({
+    "visual studio code",
+    "vs code",
+    "code",
+    "code - insiders",
+    "cursor",
+    "windsurf",
+    "vscodium",
+    "codium",
+})
+
+
+def _eh_caminho_unc(caminho: str) -> bool:
+    texto = (caminho or "").strip()
+    return texto.startswith(("\\\\", "//"))
+
+
+def _uri_arquivo_para_caminho_local(uri: Any) -> str | None:
+    """Converte URI file:/// local em caminho absoluto normalizado; ignora remotos e UNC."""
+    if not isinstance(uri, str) or not uri.strip():
+        return None
+    parsed = urllib.parse.urlparse(uri.strip())
+    if parsed.scheme.lower() != "file" or parsed.netloc:
+        return None
+    caminho = urllib.parse.unquote(parsed.path or "")
+    if not caminho or "\x00" in caminho:
+        return None
+    if re.match(r"^/[A-Za-z]:[\\/]", caminho):
+        caminho = caminho[1:]
+    if _eh_caminho_unc(caminho):
+        return None
+    normalizado = os.path.normpath(caminho)
+    if _eh_caminho_unc(normalizado) or not os.path.isabs(normalizado):
+        return None
+    return normalizado
+
+
+def _caminhos_storage_editor(app_exe: str) -> list[str]:
+    exe = os.path.basename((app_exe or "").strip()).lower()
+    sub = _EDITOR_STORAGE_SUBPATHS.get(exe)
+    if not sub:
+        return []
+    appdata = os.getenv("APPDATA")
+    if not appdata:
+        return []
+    return [os.path.join(appdata, *sub)]
+
+
+def _pastas_do_storage(caminho_storage: str) -> tuple[list[str], list[str]]:
+    """Lê (janelas_abertas, pastas_recentes) locais de um storage.json do VS Code ou Cursor."""
+    if not caminho_storage or _eh_caminho_unc(caminho_storage) or not os.path.isfile(caminho_storage):
+        return [], []
+    try:
+        with open(caminho_storage, "r", encoding="utf-8") as f:
+            dados = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return [], []
+    if not isinstance(dados, dict):
+        return [], []
+
+    abertas: list[str] = []
+    win_state = dados.get("windowsState")
+    if isinstance(win_state, dict):
+        janelas: list[Any] = []
+        opened = win_state.get("openedWindows")
+        if isinstance(opened, list):
+            janelas.extend(opened)
+        last_win = win_state.get("lastActiveWindow")
+        if isinstance(last_win, dict):
+            janelas.append(last_win)
+        for j in janelas:
+            if not isinstance(j, dict):
+                continue
+            for chave in ("folder", "folderUri"):
+                local = _uri_arquivo_para_caminho_local(j.get(chave))
+                if local:
+                    abertas.append(local)
+
+    recentes: list[str] = []
+    opened_paths = dados.get("openedPathsList")
+    if isinstance(opened_paths, dict):
+        entries = opened_paths.get("entries")
+        if isinstance(entries, list):
+            for ent in entries:
+                if not isinstance(ent, dict):
+                    continue
+                for chave in ("folderUri", "folder"):
+                    local = _uri_arquivo_para_caminho_local(ent.get(chave))
+                    if local:
+                        recentes.append(local)
+        workspaces3 = opened_paths.get("workspaces3")
+        if isinstance(workspaces3, list):
+            for uri in workspaces3:
+                local = _uri_arquivo_para_caminho_local(uri)
+                if local:
+                    recentes.append(local)
+    return abertas, recentes
+
+
+def _eh_repo_git_local(caminho: str, flags: int) -> bool:
+    import subprocess
+
+    try:
+        res = subprocess.run(
+            ["git", "-C", caminho, "rev-parse", "--is-inside-work-tree"],
+            capture_output=True, text=True, timeout=GIT_TIMEOUT_S, check=False,
+            creationflags=flags,
+        )
+        return res.returncode == 0 and "true" in res.stdout.lower()
+    except Exception:  # noqa: BLE001 — fronteira defensiva: subprocess git em diretório candidato
+        return False
+
+
+def _resolver_pastas_por_nome(
+    segmentos: list[str],
+    app_exe: str,
+    flags: int,
+    storage_paths: Iterable[str] | None = None,
+    workspace_roots: Iterable[str] | None = None,
+) -> str | None:
+    """Resolve um repositório git local quando o título traz apenas o nome da pasta.
+
+    Ordem de prioridade: raízes injetadas (workspace_roots), janelas abertas no storage.json
+    do editor e pastas recentes no storage.json. Recusa ambiguidade retornando None.
+    """
+    nomes: list[str] = []
+    for seg in reversed(segmentos):
+        nome = seg.strip()
+        if (
+            not nome
+            or nome.casefold() in _NOMES_DE_EDITOR
+            or any(c in nome for c in ("/", "\\", ":", "\x00"))
+            or nome in (".", "..")
+            or ".." in nome
+        ):
+            continue
+        nomes.append(nome)
+    if not nomes:
+        return None
+
+    caminhos_storage = list(storage_paths) if storage_paths is not None else _caminhos_storage_editor(app_exe)
+    raizes = [r for r in (workspace_roots or ()) if isinstance(r, str) and r.strip() and not _eh_caminho_unc(r)]
+    if not caminhos_storage and not raizes:
+        return None
+
+    abertas: list[str] = []
+    recentes: list[str] = []
+    for st_path in caminhos_storage:
+        a, r = _pastas_do_storage(st_path)
+        abertas.extend(a)
+        recentes.extend(r)
+
+    def _candidatos_em_raizes(alvo_cf: str) -> list[str]:
+        encontrados: list[str] = []
+        for raiz in raizes:
+            if not os.path.isdir(raiz):
+                continue
+            try:
+                with os.scandir(raiz) as it:
+                    for entrada in it:
+                        if entrada.name.casefold() == alvo_cf and entrada.is_dir():
+                            encontrados.append(entrada.path)
+            except OSError:
+                continue
+        return encontrados
+
+    for nome in nomes:
+        alvo_cf = nome.casefold()
+        niveis = (
+            _candidatos_em_raizes(alvo_cf),
+            [p for p in abertas if os.path.basename(p.rstrip("\\/")).casefold() == alvo_cf],
+            [p for p in recentes if os.path.basename(p.rstrip("\\/")).casefold() == alvo_cf],
+        )
+        for candidatos in niveis:
+            unicos: dict[str, str] = {}
+            for cand in candidatos:
+                if _eh_caminho_unc(cand) or not os.path.isdir(cand):
+                    continue
+                chave = os.path.normcase(os.path.realpath(cand))
+                unicos.setdefault(chave, cand)
+            repos = [p for p in unicos.values() if _eh_repo_git_local(p, flags)]
+            if len(repos) == 1:
+                return repos[0]
+            if len(repos) > 1:
+                # Ambiguidade entre repositórios distintos com o mesmo nome: não adivinhar.
+                return None
+    return None
+
 
 class ContextManager:
     """Detecta a janela ativa e gera instruções contextuais para a IA."""
@@ -217,7 +417,14 @@ class ContextManager:
         return ""
 
     @classmethod
-    def get_git_context(cls, window_title: str = "", app_exe: str = "") -> str:
+    def get_git_context(
+        cls,
+        window_title: str = "",
+        app_exe: str = "",
+        *,
+        storage_paths: Iterable[str] | None = None,
+        workspace_roots: Iterable[str] | None = None,
+    ) -> str:
         """
         Inspeciona o repositório Git do projeto em foco e extrai informações essenciais:
         branch ativa, arquivos modificados e último commit.
@@ -226,34 +433,33 @@ class ContextManager:
         import subprocess
 
         candidate_dirs: list[str] = []
+        segmentos = [p.strip() for p in window_title.split(" - ") if p.strip()] if window_title else []
 
-        if window_title:
-            for part in window_title.split(" - "):
-                part = part.strip()
-                if os.path.isabs(part) and os.path.isdir(part):
-                    candidate_dirs.insert(0, part)
-                elif ":" in part and ("\\" in part or "/" in part):
-                    cand = part.split()[-1]
-                    if os.path.isdir(cand):
-                        candidate_dirs.insert(0, cand)
-
-        if not candidate_dirs:
-            return ""
+        for part in segmentos:
+            if _eh_caminho_unc(part):
+                continue
+            if os.path.isabs(part) and os.path.isdir(part):
+                candidate_dirs.insert(0, part)
+            elif ":" in part and ("\\" in part or "/" in part):
+                cand = part.split()[-1]
+                if not _eh_caminho_unc(cand) and os.path.isdir(cand):
+                    candidate_dirs.insert(0, cand)
 
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         repo_dir = None
         for cand in candidate_dirs:
-            try:
-                res = subprocess.run(
-                    ["git", "-C", cand, "rev-parse", "--is-inside-work-tree"],
-                    capture_output=True, text=True, timeout=0.4, check=False,
-                    creationflags=flags,
-                )
-                if res.returncode == 0 and "true" in res.stdout.lower():
-                    repo_dir = cand
-                    break
-            except Exception:  # noqa: BLE001, S112 — fronteira defensiva: subprocess git em diretório candidato
-                continue
+            if _eh_repo_git_local(cand, flags):
+                repo_dir = cand
+                break
+
+        if not repo_dir and segmentos:
+            repo_dir = _resolver_pastas_por_nome(
+                segmentos,
+                app_exe,
+                flags,
+                storage_paths=storage_paths,
+                workspace_roots=workspace_roots,
+            )
 
         if not repo_dir:
             return ""
@@ -261,7 +467,7 @@ class ContextManager:
         try:
             res_root = subprocess.run(
                 ["git", "-C", repo_dir, "rev-parse", "--show-toplevel"],
-                capture_output=True, text=True, timeout=0.4, check=False,
+                capture_output=True, text=True, timeout=GIT_TIMEOUT_S, check=False,
                 creationflags=flags,
             )
             root_path = res_root.stdout.strip() if res_root.returncode == 0 else repo_dir
@@ -269,14 +475,14 @@ class ContextManager:
 
             res_b = subprocess.run(
                 ["git", "-C", repo_dir, "branch", "--show-current"],
-                capture_output=True, text=True, timeout=0.4, check=False,
+                capture_output=True, text=True, timeout=GIT_TIMEOUT_S, check=False,
                 creationflags=flags,
             )
             branch = res_b.stdout.strip() if res_b.returncode == 0 else "main"
 
             res_s = subprocess.run(
                 ["git", "-C", repo_dir, "status", "--short"],
-                capture_output=True, text=True, timeout=0.4, check=False,
+                capture_output=True, text=True, timeout=GIT_TIMEOUT_S, check=False,
                 creationflags=flags,
             )
             status_lines = [line.strip() for line in res_s.stdout.splitlines() if line.strip()][:5]
@@ -284,7 +490,7 @@ class ContextManager:
 
             res_c = subprocess.run(
                 ["git", "-C", repo_dir, "log", "-1", "--oneline"],
-                capture_output=True, text=True, timeout=0.4, check=False,
+                capture_output=True, text=True, timeout=GIT_TIMEOUT_S, check=False,
                 creationflags=flags,
             )
             last_commit = res_c.stdout.strip() if res_c.returncode == 0 else "Nenhum commit recente"

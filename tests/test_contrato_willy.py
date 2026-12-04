@@ -506,6 +506,7 @@ class TestContratoDoWillyComAsClasses(unittest.TestCase):
 
         # Bloco 12: as ligações novas apontam para o que existe no ConfigManager e no willy.py.
         self.assertIs(escopo["reformatar_texto"], callbacks_dash["on_reformat_text"])
+        self.assertIs(groq_estrito.fallback_429_recente, callbacks_dash["get_last_llm_fallback"])
         self.assertIs(escopo["ultimo_app_externo"], callbacks_dash["get_last_external_app"])
         callbacks_dash["on_learn_correction"]("vily", "Willy")
         cfg_estrito.learn_correction.assert_called_once_with("vily", "Willy")

@@ -60,7 +60,7 @@ class TestTranscriptionPipeline(unittest.TestCase):
             sound_mgr=self.sound_mgr,
             snippet_mgr=self.snippet_mgr,
             tts_mgr=self.tts_mgr,
-            ui_notifier=lambda st, msg=None: self.ui_status.append((st, msg)),
+            ui_notifier=lambda st, msg=None, **_k: self.ui_status.append((st, msg)),
             failed_audio_path=self.failed_audio,
             user_data_dir=self.tmp_dir,
         )

@@ -20,6 +20,16 @@ SEM_INSTALAR = "--sem-instalar" in sys.argv[1:]
 GERAR_INSTALADOR = "--instalador" in sys.argv[1:]
 
 
+def _conferir_python_312(versao=None) -> None:
+    """Aborta o build fora do Python 3.12 para evitar empacotar outro runtime (ex.: 3.13)."""
+    atual = sys.version_info if versao is None else versao
+    if (atual[0], atual[1]) != (3, 12):
+        raise SystemExit(
+            f"❌ O build do Willy exige Python 3.12 (atual: {atual[0]}.{atual[1]}). "
+            "Rode com .venv\\Scripts\\python.exe build_installer.py --sem-instalar --instalador"
+        )
+
+
 def _ler_versao() -> str:
     """Lê __version__ de versao.py sem importar o projeto (fonte única da versão)."""
     import ast
@@ -187,6 +197,8 @@ if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     except (OSError, ValueError) as e:
         print(f"[build_installer] aviso ao reconfigurar stdout para UTF-8: {e!r}", file=sys.stderr)
+
+_conferir_python_312()
 
 SITE_PACKAGES = sysconfig.get_paths()["purelib"]
 

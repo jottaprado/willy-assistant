@@ -74,6 +74,7 @@ class TestAtualizarUi(unittest.TestCase):
         msg_proc = "Aguardando a cota da Groq (18 s)..."
         self.pill.show_state("processing", msg_proc, "translate_es", True)
         texto_proc_antes = self.pill.canvas.itemcget(self.pill.text, "text")
+        self.assertEqual(msg_proc, texto_proc_antes)
 
         audio_mgr = create_autospec(AudioManager, instance=True)
         audio_mgr.is_processing = True
@@ -145,6 +146,12 @@ class TestAtualizarUi(unittest.TestCase):
         self.assertEqual(FLUTUANTE_VERDE, self.pill.canvas.itemcget(self.pill.status_icon, "fill"))
         self.assertEqual(DURACAO_SUCESSO_AVISO_MS, after_429.call_args.args[0])
         self.assertGreaterEqual(after_429.call_args.args[0], DURACAO_ERRO_MS)
+
+    def test_duracao_aviso_429_alinhada_entre_pilula_e_pipeline(self):
+        from core.pipeline.transcription_pipeline import DURACAO_AVISO_FALLBACK_429_MS
+        from ui.overlays.pill import DURACAO_SUCESSO_AVISO_MS
+
+        self.assertEqual(DURACAO_SUCESSO_AVISO_MS, DURACAO_AVISO_FALLBACK_429_MS)
 
 
 class TestDesfazer(unittest.TestCase):
