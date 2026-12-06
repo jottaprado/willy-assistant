@@ -6,6 +6,7 @@ cada clique em "reenviar" mandava o áudio inteiro para o Whisper de novo, para 
 """
 
 import unittest
+from unittest.mock import ANY
 
 from core.groq_service import FalhaDoLLM
 from core.pipeline import PipelineContext
@@ -41,7 +42,10 @@ class TestReuniaoCurtaGuardaATranscricao(_Pipeline):
                 item = self._ata_falha_com(falha)
                 self.assertTrue(self._reenviar_com_a_ata_de_volta(item).success)
                 self.groq_service.transcribe.assert_not_called()
-                self.groq_service.summarize_meeting.assert_called_once_with("texto ditado", estrito=True)
+                self.groq_service.summarize_meeting.assert_called_once_with(
+                    "texto ditado", estrito=True, progress_callback=ANY,
+                )
+                self.assertTrue(callable(self.groq_service.summarize_meeting.call_args.kwargs["progress_callback"]))
                 self.assertEqual([], self.fila.itens())
 
     def test_reenvio_sem_blocos_transcreve(self):

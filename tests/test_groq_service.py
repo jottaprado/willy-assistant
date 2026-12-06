@@ -227,11 +227,11 @@ class TestPromptComLimiteOuGroqInstavel(unittest.TestCase):
     def test_429_ou_5xx_em_todos_os_modelos_vai_para_a_fila(self):
         """No resto do pipeline, 429 e 5xx são reenvio: o prompt colava a fala crua."""
         for classe, status in ((groq.RateLimitError, 429), (groq.InternalServerError, 500)):
-            with self.subTest(status=status):
+            with self.subTest(status=status), patch("core.groq_service.time.sleep"):
                 servico = GroqService(api_key="gsk_teste")
                 cliente = MagicMock()
                 cliente.with_options.return_value = cliente
-                cliente.chat.completions.create.side_effect = [_http(classe, status)] * 3
+                cliente.chat.completions.create.side_effect = _http(classe, status)
                 servico._client = cliente
                 with self.assertRaises(classe):
                     servico.generate_agent_prompt("criar a tela de login", estrito=True)
@@ -776,8 +776,8 @@ class TestRecusaDoLLMNaoSubstituiDitado(unittest.TestCase):
             _http(groq.RateLimitError, 429),
             _resposta(self.RECUSA_PT),
             _resposta(self.RECUSA_EN),
-        ])
-        with self.assertRaises(groq.RateLimitError):
+        ] * 3)
+        with patch("core.groq_service.time.sleep"), self.assertRaises(groq.RateLimitError):
             servico_prompt.generate_agent_prompt(self.PROMPT_DITADO_1, estrito=True)
 
     def test_refine_text_instrui_dois_pontos_contextual(self):

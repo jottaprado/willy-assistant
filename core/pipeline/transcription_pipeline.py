@@ -583,6 +583,9 @@ class TranscriptionPipeline:
         except Exception as e:  # noqa: BLE001 — fronteira defensiva: callback ui_notifier externo
             print(f"[Pipeline] Erro ao notificar UI ({status}): {e!r}", file=sys.stderr)
 
+    def _progresso_pilula(self, msg: str) -> None:
+        self._notificar_ui("processing", msg)
+
     def _tocar_som(self, som: str):
         if not self.sound_mgr:
             return
@@ -857,7 +860,7 @@ class TranscriptionPipeline:
                         texto_bruto,
                         extra_context=termos_fixos,
                         estrito=True,
-                        progress_callback=lambda msg: self._notificar_ui("processing", msg),
+                        progress_callback=self._progresso_pilula,
                         ja_traduzidos=ja_trad,
                         ao_traduzir=self._pedacos_traducao.__setitem__,
                     )
@@ -885,7 +888,9 @@ class TranscriptionPipeline:
                 self._texto_cru = texto_bruto  # a transcrição da reunião, antes da ata
                 self._notificar_ui("processing", "Willy gerando Ata Executiva...")
                 try:
-                    ata = self.groq_service.summarize_meeting(texto_bruto, estrito=True)
+                    ata = self.groq_service.summarize_meeting(
+                        texto_bruto, estrito=True, progress_callback=self._progresso_pilula,
+                    )
                     self._registrar_fallback_429()
                     return ata, auto_send
                 except FalhaDoLLM as falha:
@@ -906,7 +911,11 @@ class TranscriptionPipeline:
                 combined = f"{context_instr}\n\n{git_context}".strip() if git_context else context_instr
                 try:
                     prompt_gerado = self.groq_service.generate_agent_prompt(
-                        texto_bruto, extra_context=combined, estrito=True)
+                        texto_bruto,
+                        extra_context=combined,
+                        estrito=True,
+                        progress_callback=self._progresso_pilula,
+                    )
                     self._registrar_fallback_429()
                     return prompt_gerado, auto_send
                 except FalhaDoLLM as falha:
@@ -944,7 +953,9 @@ class TranscriptionPipeline:
                     texto_bruto = self._limpar_cacoetes(texto_bruto)
                 self._notificar_ui("processing", "Willy transformando seleção com IA...")
                 try:
-                    transformado = self.groq_service.transform_text(base_text, texto_bruto, estrito=True)
+                    transformado = self.groq_service.transform_text(
+                        base_text, texto_bruto, estrito=True, progress_callback=self._progresso_pilula,
+                    )
                     self._registrar_fallback_429()
                     return transformado, auto_send
                 except FalhaDoLLM as falha:
@@ -1098,7 +1109,9 @@ class TranscriptionPipeline:
                     return "", "paste", auto_send_enter
                 self._notificar_ui("processing", "Willy transformando seleção com IA...")
                 try:
-                    transf_res = self.groq_service.transform_text(sel_text, transf_inst, estrito=True)
+                    transf_res = self.groq_service.transform_text(
+                        sel_text, transf_inst, estrito=True, progress_callback=self._progresso_pilula,
+                    )
                     self._registrar_fallback_429()
                 except FalhaDoLLM as falha:
                     # Sem isto, a seleção era colada sobre ela mesma, ou a frase do comando era
@@ -1126,7 +1139,9 @@ class TranscriptionPipeline:
                 self._notificar_ui("processing", "Willy executando ação...")
                 sel_text = ActionManager.get_selected_text()
                 try:
-                    action_res = ActionManager.process_action(cmd, self.groq_service, sel_text)
+                    action_res = ActionManager.process_action(
+                        cmd, self.groq_service, sel_text, progress_callback=self._progresso_pilula,
+                    )
                     self._registrar_fallback_429()
                 except FalhaDoLLM as falha:
                     if falha.transitoria and falha.causa is not None:
@@ -1159,6 +1174,7 @@ class TranscriptionPipeline:
                 smart_paragraphing=getattr(self.config_mgr, "smart_paragraphing", True),
                 profile=getattr(self.config_mgr, "processing_profile", "dev"),
                 estrito=True,
+                progress_callback=self._progresso_pilula,
             )
             self._registrar_fallback_429()
         except FalhaDoLLM as falha:
@@ -1481,7 +1497,7 @@ class TranscriptionPipeline:
                 texto_cru = texto
                 self._notificar_ui("processing", "Willy gerando Ata Executiva...")
                 try:
-                    texto = self.groq_service.summarize_meeting(texto, estrito=True)
+                    texto = self.groq_service.summarize_meeting(texto, estrito=True, progress_callback=_prog)
                 except FalhaDoLLM as falha:
                     texto = _ATA_AUSENTE + falha.reserva
                 modo_registro = "meeting"

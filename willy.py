@@ -1457,6 +1457,7 @@ def capturar_e_testar_ditado(stop_event=None, on_level=None) -> tuple[bool, str,
             tone=config_mgr.output_tone,
             smart_paragraphing=config_mgr.smart_paragraphing,
             profile=config_mgr.processing_profile,
+            esperar_cota=False,
         )
     except Exception:  # noqa: BLE001 — fronteira defensiva: fallback seguro para o texto bruto no teste guiado
         refinado = bruto
@@ -1588,28 +1589,39 @@ def ultimo_app_externo() -> tuple[str, str] | None:
 TONS_DO_REFORMATAR = ("natural", "formal", "concise", "bullet_points", "technical")
 
 
-def reformatar_texto(texto: str, acao: str) -> str:
+def reformatar_texto(texto: str, acao: str, progress_callback=None) -> str:
     """O "Reformatar / Traduzir" de um item do Histórico, pela Groq: um tom de TONS_DO_REFORMATAR,
     "translate" (inglês) ou "translate_es" (espanhol).
 
     Chamada pela aba numa thread dela, nunca na da interface. Falha da IA ou da rede sobe
     (FalhaDoLLM, erro do cliente): a aba avisa, e o item fica como estava.
     """
+    from core.groq_service import LIMITE_DE_ESPERAS_POR_PEDACO, TETO_DE_ESPERA_DA_COTA_S
     from core.text_processing import TextProcessor
 
     groq_service.limpar_fallback_429()
     termos = config_mgr.get_vocab_terms()
     termos_fixos = f"Termos da pessoa, que ficam como estão: {', '.join(termos)}" if termos else ""
     if acao == "translate":
-        resultado = groq_service.translate_to_english(texto, extra_context=termos_fixos, estrito=True)
+        resultado = groq_service.translate_to_english(
+            texto, extra_context=termos_fixos, estrito=True, progress_callback=progress_callback,
+        )
     elif acao == "translate_es":
-        resultado = groq_service.translate_to_spanish(texto, extra_context=termos_fixos, estrito=True)
+        resultado = groq_service.translate_to_spanish(
+            texto, extra_context=termos_fixos, estrito=True, progress_callback=progress_callback,
+        )
     elif acao in TONS_DO_REFORMATAR:
         # O perfil Puro tira o LLM do ditado, pela latência; aqui a pessoa pediu a IA num clique.
         perfil = "dev" if config_mgr.processing_profile == "puro" else config_mgr.processing_profile
-        resultado = groq_service.refine_text(texto, enabled=True, tone=acao,
-                                             smart_paragraphing=config_mgr.smart_paragraphing,
-                                             profile=perfil, estrito=True)
+        resultado = groq_service.refine_text(
+            texto, enabled=True, tone=acao,
+            smart_paragraphing=config_mgr.smart_paragraphing,
+            profile=perfil, estrito=True,
+            progress_callback=progress_callback,
+            teto_espera_cota_s=TETO_DE_ESPERA_DA_COTA_S,
+            limite_esperas_cota=LIMITE_DE_ESPERAS_POR_PEDACO,
+            aviso_retomada="Willy reformatando...",
+        )
         resultado = TextProcessor.pontuar_perguntas(resultado)
     else:
         raise ValueError(f"ação de reformatação desconhecida: {acao!r}")
