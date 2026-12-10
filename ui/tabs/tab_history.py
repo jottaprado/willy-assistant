@@ -3,6 +3,7 @@ Módulo da Aba de Histórico de Prompts & Transcrições do Willy Dashboard.
 Redenhado no estilo minimalista e sofisticado inspirado na Apple (macOS HIG, Raycast, Things 3).
 """
 
+import inspect
 import os
 import queue
 import sys
@@ -147,14 +148,29 @@ def _texto_original(item: dict[str, Any]) -> str | None:
     return None
 
 
+def _aceita_progress_callback(fn: Callable[..., Any]) -> bool:
+    """Indica se um callback `on_reformat_text` aceita o argumento nomeado `progress_callback`."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "progress_callback" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 def _em_segundo_plano(widget: Any, trabalho: Callable[[], Any],
-                      ao_terminar: Callable[[bool, Any], None]) -> threading.Thread:
+                      ao_terminar: Callable[[bool, Any], None],
+                      progresso: queue.Queue[str] | None = None,
+                      ao_progredir: Callable[[str], None] | None = None) -> threading.Thread:
     """Roda `trabalho` (a chamada à Groq) numa thread e entrega o resultado à da interface.
 
     A thread não toca no Tk: põe o resultado numa fila, e a interface a confere com
     `widget.after`, que só roda na thread dela. O Tk chamado de outra thread trava ou levanta
     "main thread is not in main loop". `ao_terminar(ok, valor)` recebe o retorno, ou a exceção;
     não é chamado se o widget sumiu antes da resposta (a aba foi refeita ou fechada).
+    Quando `progresso` e `ao_progredir` são informados, mensagens intermediárias (como a espera
+    da cota 429) são drenadas na thread do Tk enquanto o trabalho ainda está em andamento.
     """
     resposta: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
 
@@ -170,9 +186,18 @@ def _em_segundo_plano(widget: Any, trabalho: Callable[[], Any],
                 return
         except tk.TclError:
             return
+        ultimo_progresso: str | None = None
+        if progresso is not None:
+            while True:
+                try:
+                    ultimo_progresso = progresso.get_nowait()
+                except queue.Empty:
+                    break
         try:
             ok, valor = resposta.get_nowait()
         except queue.Empty:
+            if ultimo_progresso and ao_progredir is not None:
+                ao_progredir(ultimo_progresso)
             widget.after(INTERVALO_DA_RESPOSTA_MS, _conferir)
             return
         ao_terminar(ok, valor)
@@ -1365,9 +1390,14 @@ class HistoryTab(ctk.CTkFrame):
         concluido = {"translate": "Traduzido para o inglês", "translate_es": "Traduzido para o espanhol"}.get(
             acao, "Reformatado")
         ler_fallback = self.callbacks.get("get_last_llm_fallback")
+        progresso_fila: queue.Queue[str] = queue.Queue()
+        passa_progresso = _aceita_progress_callback(reformatar)
 
         def _trabalho():
-            texto_novo = reformatar(base, acao)
+            if passa_progresso:
+                texto_novo = reformatar(base, acao, progress_callback=progresso_fila.put)
+            else:
+                texto_novo = reformatar(base, acao)
             fb = None
             if callable(ler_fallback):
                 try:
@@ -1395,7 +1425,13 @@ class HistoryTab(ctk.CTkFrame):
             self._aplicar_novo_texto(item, texto_novo.strip(), acao if traducao else None, concluido_msg,
                                      preservar_raw=base, toast_duracao_ms=toast_ms)
 
-        _em_segundo_plano(self, _trabalho, _terminar)
+        _em_segundo_plano(
+            self,
+            _trabalho,
+            _terminar,
+            progresso=progresso_fila,
+            ao_progredir=self._mostrar_progresso,
+        )
 
     def _restaurar_original(self, item: dict[str, Any]):
         """Volta à fala antes da IA, sem chamar a IA. Uma tradução volta a ser ditado: o

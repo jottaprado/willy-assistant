@@ -9,6 +9,7 @@ import re
 import sys
 import threading
 import time
+from collections.abc import Callable
 from typing import NamedTuple
 
 import keyboard
@@ -472,12 +473,18 @@ class ActionManager:
 
 
     @classmethod
-    def process_action(cls, command: str, groq_service, selected_text: str | None = None) -> str | None:
+    def process_action(cls, command: str, groq_service, selected_text: str | None = None,
+                       progress_callback: Callable[[str], None] | None = None) -> str | None:
         """Envia a instrução de ação para o modelo da Groq."""
         if not command or not groq_service.client:
             return None
 
-        from core.groq_service import ERROS_PASSAGEIROS, FalhaDoLLM, RecusaDoLLM
+        from core.groq_service import (
+            ERROS_PASSAGEIROS,
+            FalhaDoLLM,
+            RecusaDoLLM,
+            executar_com_espera_de_cota,
+        )
 
         # Rota especializada para prompts e missões executivas de agentes (/goal, maestro, loop)
         if re.search(r'\b(?:prompt|miss[aã]o|goal|agente|maestro)\b', command, re.IGNORECASE):
@@ -485,7 +492,9 @@ class ActionManager:
             if selected_text:
                 payload = f"DEMANDA / ESCOPO:\n{command}\n\nCONTEÚDO DE REFERÊNCIA:\n{selected_text}"
             try:
-                res = groq_service.generate_agent_prompt(payload, extra_context=selected_text or "", estrito=True)
+                res = groq_service.generate_agent_prompt(
+                    payload, extra_context=selected_text or "", estrito=True, progress_callback=progress_callback,
+                )
             except ERROS_PASSAGEIROS:
                 raise
             except FalhaDoLLM as falha:
@@ -516,11 +525,15 @@ class ActionManager:
         try:
             # Pela porta única do serviço: com os modelos de raciocínio, a chamada direta colava o
             # <think> do Qwen e estourava o tempo com o raciocínio "medium" padrão do gpt-oss.
-            result = groq_service.completar_com_reserva(groq_service.client, [
-                {"role": "system", "content": system_instruction},
-                {"role": "user", "content": prompt}
-            ], temperature=0.1, max_tokens=2048, timeout=6.0, entrada=selected_text or command,
-                aceitar_recusa_entre_familias=True)
+            result = executar_com_espera_de_cota(
+                lambda: groq_service.completar_com_reserva(groq_service.client, [
+                    {"role": "system", "content": system_instruction},
+                    {"role": "user", "content": prompt}
+                ], temperature=0.1, max_tokens=2048, timeout=6.0, entrada=selected_text or command,
+                    aceitar_recusa_entre_familias=True),
+                progress_callback=progress_callback,
+                aviso_retomada="Willy executando ação...",
+            )
             return result or None
         except ERROS_PASSAGEIROS:
             # Rede, 429 ou 5xx: o pedido ditado não tem reserva para colar. Sobe até o pipeline,

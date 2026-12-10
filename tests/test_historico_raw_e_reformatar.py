@@ -483,6 +483,99 @@ class TestReformatarNoCartao(_AbaDeHistorico):
         self.assertTrue(_bombear(self.root, lambda: self._do_disco(item2["id"])["text"] == "Buenos dias equipo tecnico."))
         self.assertIn("Traduzido para o espanhol com Flash (limite no Smart) e copiado", tab2.lbl_toast.cget("text"))
 
+    def test_reformatar_e_traduzir_mostram_progresso_de_espera_429_no_rodape_do_historico(self):
+        import groq
+        import httpx
+
+        from core import modelos_llm
+        from core.groq_service import LIMITE_DE_ESPERAS_POR_PEDACO, TETO_DE_ESPERA_DA_COTA_S
+
+        item = self.store.save_history_item("texto tecnico de alerta no monitoramento")[0]
+        servico = GroqService(api_key="gsk_teste", llm_model=modelos_llm.SMART)
+        cliente = MagicMock()
+        cliente.with_options.return_value = cliente
+        req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+        erro_40 = groq.RateLimitError(
+            "limite",
+            response=httpx.Response(429, headers={"retry-after": "40"}, request=req),
+            body=None,
+        )
+        resp_ok = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Texto formal consolidado."), finish_reason="stop")]
+        )
+        cliente.chat.completions.create.side_effect = [erro_40, erro_40, resp_ok]
+        servico._client = cliente
+
+        dormindo = threading.Event()
+        liberar = threading.Event()
+        esperas: list[float] = []
+        real_sleep = time.sleep
+
+        def _sleep_controlado(seg: float) -> None:
+            if threading.current_thread() is threading.main_thread():
+                real_sleep(seg)
+                return
+            esperas.append(seg)
+            dormindo.set()
+            liberar.wait(3)
+
+        def _reformatar_com_progresso(texto, acao, progress_callback=None):
+            servico.limpar_fallback_429()
+            return servico.refine_text(
+                texto,
+                enabled=True,
+                tone=acao,
+                estrito=True,
+                progress_callback=progress_callback,
+                teto_espera_cota_s=TETO_DE_ESPERA_DA_COTA_S,
+                limite_esperas_cota=LIMITE_DE_ESPERAS_POR_PEDACO,
+                aviso_retomada="Willy reformatando...",
+            )
+
+        tab = self._aba(
+            on_reformat_text=_reformatar_com_progresso,
+            get_last_llm_fallback=servico.fallback_429_recente,
+        )
+        with patch("core.groq_service.time.sleep", side_effect=_sleep_controlado):
+            self._abrir_reformatar(tab)["Formal"].invoke()
+            self.assertTrue(dormindo.wait(3), "worker deveria entrar na espera da cota")
+            self.assertTrue(
+                _bombear(self.root, lambda: "Aguardando a cota da Groq (40 s)..." in tab.lbl_toast.cget("text")),
+                f"rodape deveria mostrar aviso de espera 429, mas mostrou {tab.lbl_toast.cget('text')!r}",
+            )
+            liberar.set()
+            self.assertTrue(_bombear(self.root, lambda: self._do_disco(item["id"])["text"] == "Texto formal consolidado."))
+        self.assertEqual([40.0], esperas)
+        self.assertIn("Reformatado e copiado", tab.lbl_toast.cget("text"))
+
+        # Traducao no Historico tambem exibe a espera no rodape.
+        item2 = self.store.save_history_item("bom dia equipe de infraestrutura")[-1]
+        resp_es = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Buenos dias equipo de infraestructura."), finish_reason="stop")]
+        )
+        cliente.chat.completions.create.side_effect = [erro_40, erro_40, resp_es]
+        dormindo.clear()
+        liberar.clear()
+
+        def _traduzir_com_progresso(texto, acao, progress_callback=None):
+            servico.limpar_fallback_429()
+            return servico.translate_to_spanish(texto, estrito=True, progress_callback=progress_callback)
+
+        tab2 = self._aba(
+            on_reformat_text=_traduzir_com_progresso,
+            get_last_llm_fallback=servico.fallback_429_recente,
+        )
+        with patch("core.groq_service.time.sleep", side_effect=_sleep_controlado):
+            self._abrir_reformatar(tab2)["Traduzir para Espanhol (ES)"].invoke()
+            self.assertTrue(dormindo.wait(3))
+            self.assertTrue(
+                _bombear(self.root, lambda: "Aguardando a cota da Groq (40 s)..." in tab2.lbl_toast.cget("text")),
+                f"rodape deveria mostrar aviso de espera 429 na traducao, mas mostrou {tab2.lbl_toast.cget('text')!r}",
+            )
+            liberar.set()
+            self.assertTrue(_bombear(self.root, lambda: self._do_disco(item2["id"])["text"] == "Buenos dias equipo de infraestructura."))
+        self.assertIn("Traduzido para o espanhol e copiado", tab2.lbl_toast.cget("text"))
+
 
 class TestSpotlightAlternaOOriginal(unittest.TestCase):
     @classmethod
@@ -627,6 +720,41 @@ class TestPosProcessamentoReformatarTexto(unittest.TestCase):
         reformatar, _ = self._carregar_reformatar(cfg, svc)
         self.assertEqual("Texto formal.", reformatar("texto simples", "formal"))
         self.assertEqual(["limpar", "refine"], ordem)
+
+    def test_reformatar_texto_usa_espera_completa_65s_e_repassa_progress_callback(self):
+        import groq
+        import httpx
+
+        from core import modelos_llm
+
+        cfg = MagicMock()
+        cfg.get_vocab_terms.return_value = []
+        cfg.processing_profile = "dev"
+        cfg.smart_paragraphing = True
+        cfg.load_replacements.return_value = {}
+
+        svc = GroqService(api_key="gsk_teste", llm_model=modelos_llm.SMART)
+        cli = MagicMock()
+        cli.with_options.return_value = cli
+        req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+        erro_40 = groq.RateLimitError(
+            "limite",
+            response=httpx.Response(429, headers={"retry-after": "40"}, request=req),
+            body=None,
+        )
+        resp_ok = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Relatório formal entregue."), finish_reason="stop")]
+        )
+        cli.chat.completions.create.side_effect = [erro_40, erro_40, resp_ok]
+        svc._client = cli
+
+        reformatar, _ = self._carregar_reformatar(cfg, svc)
+        avisos: list[str] = []
+        with patch("core.groq_service.time.sleep") as sleep_mock:
+            saida = reformatar("relatorio tecnico entregue no prazo", "formal", progress_callback=avisos.append)
+        self.assertEqual("Relatório formal entregue.", saida)
+        sleep_mock.assert_called_once_with(40.0)
+        self.assertEqual(["Aguardando a cota da Groq (40 s)...", "Willy reformatando..."], avisos)
 
 
 if __name__ == "__main__":

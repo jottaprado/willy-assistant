@@ -525,6 +525,197 @@ class TestAntiAlucinacao(unittest.TestCase):
         servico, _ = _servico(_verbose(_seg(" Bloco."), _seg(" Subtitles by the community")))
         self.assertEqual("Bloco.\n\nBloco.", servico.transcribe_chunks([io.BytesIO(b"a"), io.BytesIO(b"b")], "ctx"))
 
+    def test_logprob_extremo_descarta_segmento_longo_ou_duvidoso_e_preserva_jargao_curto(self):
+        # Segmento longo (exatamente 4 palavras) com avg_logprob < -1.35 sai mesmo com no_speech_prob baixo.
+        resp_longo = _verbose(
+            _seg(" Primeiro trecho limpo."),
+            _seg(" Ruido estranho sem sentido", sem_fala=0.10, logprob=-1.36),
+            _seg(" Segundo trecho limpo."),
+        )
+        self.assertEqual("Primeiro trecho limpo. Segundo trecho limpo.", texto_limpo_da_transcricao(resp_longo))
+
+        # Fronteira exata: -1.35 com no_speech_prob baixo fica.
+        resp_fronteira = _verbose(_seg(" Fala tecnica com termos raros", sem_fala=0.10, logprob=-1.35))
+        self.assertEqual("Fala tecnica com termos raros", texto_limpo_da_transcricao(resp_fronteira))
+
+        # Segmento curto (<= 3 palavras) com no_speech_prob < 0.30 fica para nao cortar jargao isolado.
+        resp_jargao = _verbose(_seg(" Kubeadm, Helm, Cilium", sem_fala=0.29, logprob=-1.50))
+        self.assertEqual("Kubeadm, Helm, Cilium", texto_limpo_da_transcricao(resp_jargao))
+
+        # Segmento curto com no_speech_prob >= 0.30 e avg_logprob < -1.35 sai.
+        resp_curto_duvidoso = _verbose(
+            _seg(" Inicio limpo."),
+            _seg(" Blop Zorg", sem_fala=0.30, logprob=-1.36),
+        )
+        self.assertEqual("Inicio limpo.", texto_limpo_da_transcricao(resp_curto_duvidoso))
+
+    def test_surto_de_lista_em_caixa_alta_sai_no_meio_inicio_e_fim_preservando_fala(self):
+        from core.groq_service import sem_surto_de_alucinacao
+
+        surto_1 = (
+            "Norte, Serra, ZQX, Calmo, XPL, Vasto, Plano, Borda, VRT, MKL, "
+            "TREMOR, ZALTO, PLINK, QURTO, BRANCA, DRIVO, SOLTA, VEXOR, KRAN, LOMBO."
+        )
+        surto_2 = (
+            "MALVO, ZAAAAA, BRINCO, KROK, TRALVO, FR, DORMU, KROK, POR VEXA, "
+            "TALBO, KROK, TIPO KROK, SUB, VORT"
+        )
+        bruto = (
+            f"Consideração importante do relatório. {surto_1} {surto_2} "
+            "e junto com isso seguimos para o próximo passo."
+        )
+        esperado = "Consideração importante do relatório. e junto com isso seguimos para o próximo passo."
+        self.assertEqual(esperado, sem_surto_de_alucinacao(bruto))
+        self.assertEqual(esperado, texto_limpo_da_transcricao(_verbose(_seg(" " + bruto))))
+        self.assertEqual(esperado, texto_limpo_da_transcricao(SimpleNamespace(text=bruto)))
+
+        # Surto inteiro vira vazio.
+        self.assertEqual("", sem_surto_de_alucinacao(surto_1))
+
+        # Surto no inicio, meio e fim com pontuacao e virgulas preserva a emenda limpa.
+        surto_12 = "Norte, Serra, Calmo, Plano, FR, TREMOR, ZALTO, PLINK, QURTO, BRANCA, DRIVO, SOLTA"
+        self.assertEqual(
+            "Vamos revisar o cronograma hoje.",
+            sem_surto_de_alucinacao(f"{surto_1} Vamos revisar o cronograma hoje."),
+        )
+        self.assertEqual(
+            "Vamos revisar o cronograma hoje.",
+            sem_surto_de_alucinacao(f"Vamos revisar o cronograma hoje. {surto_1}"),
+        )
+        self.assertEqual(
+            "Consideração importante. e seguimos.",
+            sem_surto_de_alucinacao(f"Consideração importante. {surto_12}, e seguimos."),
+        )
+        self.assertEqual(
+            "vamos lá.",
+            sem_surto_de_alucinacao(f"{surto_12}, vamos lá."),
+        )
+        self.assertEqual(
+            "Falei antes, e depois.",
+            sem_surto_de_alucinacao(f"Falei antes, {surto_12}, e depois."),
+        )
+        self.assertEqual(
+            "Falei antes, e depois.",
+            sem_surto_de_alucinacao(f"Falei antes, {surto_12} e depois."),
+        )
+        self.assertEqual(
+            "Falei antes.",
+            sem_surto_de_alucinacao(f"Falei antes, {surto_12}."),
+        )
+
+        # Surto menor (6 itens) com letra alongada (4+ repeticoes) ou termo repetido 3x sai.
+        curto_alongado = "ALFA, ZAAAAA, BRINCO, TRALVO, DORMU, VORT"
+        self.assertEqual("Inicio.", sem_surto_de_alucinacao(f"Inicio. {curto_alongado}."))
+        curto_repetido = "KROK, BRINCO, KROK, TRALVO, DORMU, KROK"
+        self.assertEqual("Inicio.", sem_surto_de_alucinacao(f"Inicio. {curto_repetido}."))
+
+        # Em segmento fraco (avg_logprob <= -0.60 ou no_speech_prob >= 0.40), 8 itens (6 caps, 5 longas) ja saem.
+        surto_oito = "Norte, Vasto, FR, TREMOR, ZALTO, PLINK, QURTO, DRIVO"
+        resp_fraco = _verbose(
+            _seg(" Primeiro ponto."),
+            _seg(" " + surto_oito, sem_fala=0.45, logprob=-0.65),
+            _seg(" Segundo ponto."),
+        )
+        self.assertEqual("Primeiro ponto. Segundo ponto.", texto_limpo_da_transcricao(resp_fraco))
+
+    def test_listas_legitimas_nao_sao_removidas_pelo_filtro_de_surto(self):
+        import time
+
+        from core.groq_service import sem_surto_de_alucinacao
+
+        legitimos = (
+            "Hoje eu uso Python, Java, C.",
+            "Trabalhamos com API, SQL, Docker, React, Next.js, AWS e GCP.",
+            "Precisamos suportar HTML, HTTP, HTTPS, JSON, YAML, TOML, CORS, CSRF, REST e GRPC.",
+            "Os protocolos são API, SQL, JWT, DNS, TCP, UDP, SSH, FTP, TLS, SSL, AWS, GCP.",
+            "Os estados atendidos são SP, RJ, MG, RS, PR, SC, BA, PE, CE, GO, PA, MA, ES, MT e DF.",
+            "Conversei com Ana, Bruno, Carlos, Daniela, Eduardo, Fernanda, Gabriel, Helena, Igor, Juliana, Lucas, Mariana e Natália.",
+            "ATENÇÃO, EQUIPE, REUNIÃO CANCELADA HOJE",
+            "Comprei arroz, feijão, macarrão, tomate, cebola, alho, cenoura, batata, alface, rúcula, limão e laranja.",
+            # Fronteiras abaixo dos gatilhos (11 itens, 7 caps em 12, 6 longas em 12, <50% caps com rep, 2x rep e 3 letras iguais).
+            "TREMOR, ZALTO, PLINK, QURTO, BRANCA, DRIVO, SOLTA, VEXOR, KRAN, LOMBO, MALVO",
+            "Norte, Serra, Calmo, Plano, Vasto, TREMOR, ZALTO, PLINK, QURTO, BRANCA, DRIVO, SOLTA",
+            "Norte, Serra, Calmo, Plano, FR, ZQ, TREMOR, ZALTO, PLINK, QURTO, BRANCA, DRIVO",
+            "Ana, Bruno, Carlos, Daniela, Eduardo, Fernanda, Gabriel, Helena, KROK, KROK, KROK, TRALVO, DORMU, VORT",
+            "KROK, BRINCO, KROK, TRALVO, DORMU, VORT",
+            "ALFA, ZAAA, BRINCO, TRALVO, DORMU, VORT",
+        )
+        for texto in legitimos:
+            with self.subTest(texto=texto[:45]):
+                self.assertEqual(texto, sem_surto_de_alucinacao(texto))
+                self.assertEqual(texto, texto_limpo_da_transcricao(_verbose(_seg(" " + texto))))
+
+        # Segmento fraco com prosa normal ou 7 itens sem repeticao/alongamento continua preservado.
+        resp_prosa_fraca = _verbose(_seg(" A reunião ficou marcada para amanhã cedo.", sem_fala=0.45, logprob=-0.65))
+        self.assertEqual("A reunião ficou marcada para amanhã cedo.", texto_limpo_da_transcricao(resp_prosa_fraca))
+        sete_itens = "TREMOR, ZALTO, PLINK, QURTO, BRANCA, DRIVO, SOLTA"
+        resp_sete_fraco = _verbose(_seg(" " + sete_itens, sem_fala=0.45, logprob=-0.65))
+        self.assertEqual(sete_itens, texto_limpo_da_transcricao(resp_sete_fraco))
+
+        # Desempenho linear em transcricao longa.
+        grande = ("A arquitetura do serviço segue estável com latência baixa. " * 900).strip()
+        t0 = time.monotonic()
+        self.assertEqual(grande, sem_surto_de_alucinacao(grande))
+        self.assertLess(time.monotonic() - t0, 0.5)
+
+    def test_telemetria_whisper_registra_apenas_numeros_quando_ha_descarte_ou_surto(self):
+        from contextlib import redirect_stderr
+
+        # Segmentos limpos nao sujam stderr.
+        err_limpo = io.StringIO()
+        with redirect_stderr(err_limpo):
+            self.assertEqual("Tudo certo hoje.", texto_limpo_da_transcricao(_verbose(_seg(" Tudo certo hoje."))))
+        self.assertEqual("", err_limpo.getvalue())
+
+        # Com segmento descartado e surto removido, registra apenas numeros, nunca palavras do ditado.
+        err_alerta = io.StringIO()
+        surto = "TREMOR, ZALTO, PLINK, QURTO, BRANCA, DRIVO, SOLTA, VEXOR, KRAN, LOMBO, MALVO, VORT"
+        resp = _verbose(
+            _seg(" PalavraSecretaAlfa confirmada."),
+            _seg(" PalavraDescartadaBeta ruido demais aqui", sem_fala=0.12, logprob=-1.55, compressao=1.45),
+            _seg(f" {surto}", sem_fala=0.10, logprob=-0.25),
+        )
+        with redirect_stderr(err_alerta):
+            saida = texto_limpo_da_transcricao(resp)
+        self.assertEqual("PalavraSecretaAlfa confirmada.", saida)
+        log = err_alerta.getvalue()
+        self.assertIn("[Whisper]", log)
+        for campo in (
+            "segmentos=3",
+            "descartados=1",
+            "fracos=1",
+            "surtos=1",
+            "pior_logprob=-1.55",
+            "max_no_speech=0.12",
+            "max_compressao=1.45",
+        ):
+            self.assertIn(campo, log)
+        for proibido in ("PalavraSecretaAlfa", "PalavraDescartadaBeta", "TREMOR", "ZALTO", "VORT"):
+            self.assertNotIn(proibido, log)
+
+        # Segmento fraco mantido (sem descarte nem surto) tambem registra telemetria numerica.
+        err_fraco = io.StringIO()
+        with redirect_stderr(err_fraco):
+            self.assertEqual(
+                "FraseSecretaGama mantida.",
+                texto_limpo_da_transcricao(_verbose(_seg(" FraseSecretaGama mantida.", sem_fala=0.45, logprob=-0.65))),
+            )
+        log_fraco = err_fraco.getvalue()
+        self.assertIn("[Whisper] segmentos=1 descartados=0 fracos=1 surtos=0", log_fraco)
+        self.assertNotIn("FraseSecretaGama", log_fraco)
+
+        # Resposta sem segmentos (fallback) com surto tambem registra telemetria sem vazar texto.
+        err_sem_seg = io.StringIO()
+        with redirect_stderr(err_sem_seg):
+            self.assertEqual(
+                "TextoSegredoDelta.",
+                texto_limpo_da_transcricao(SimpleNamespace(text=f"TextoSegredoDelta. {surto}.")),
+            )
+        log_sem_seg = err_sem_seg.getvalue()
+        self.assertIn("[Whisper] segmentos=0 descartados=0 fracos=0 surtos=1", log_sem_seg)
+        self.assertNotIn("TextoSegredoDelta", log_sem_seg)
+        self.assertNotIn("TREMOR", log_sem_seg)
+
 
 class TestNomeDoWilly(unittest.TestCase):
     def test_grafias_do_whisper_viram_willy(self):
@@ -596,6 +787,28 @@ class TestVocabulario(unittest.TestCase):
         ctx = self.store.build_prompt_context("Base: Python, Docker", ["docker", "Rust"], {}, max_prompt_len=850)
         self.assertEqual(1, ctx.lower().count("docker"))
         self.assertIn("Rust", ctx)
+
+    def test_prompt_base_e_vocabulario_padrao_enxutos_sem_cadeia_de_siglas(self):
+        import re
+
+        self.assertLessEqual(DEV_PROMPT_CONTEXT.count(","), 15)
+        self.assertLessEqual(DEV_PROMPT_CONTEXT_BILINGUAL.count(","), 18)
+        self.assertLess(len(DEV_PROMPT_CONTEXT_BILINGUAL), 260)
+        for base in (DEV_PROMPT_CONTEXT, DEV_PROMPT_CONTEXT_BILINGUAL, DEV_PROMPT_CONTEXT_EN):
+            for sigla in ("API", "SQL", "HTML", "CSS", "JSON", "PR"):
+                self.assertIsNone(re.search(rf"\b{sigla}\b", base), f"sigla {sigla} nao deveria estar em {base!r}")
+
+        with open(os.path.join(RAIZ, "vocabulario.txt"), encoding="utf-8") as f:
+            termos_padrao = [
+                p.strip()
+                for ln in f.read().splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+                for p in ln.split(",")
+                if p.strip()
+            ]
+        self.assertLessEqual(len(termos_padrao), 30)
+        for sigla in ("API", "SQL", "PR", "CI/CD", "RAG"):
+            self.assertNotIn(sigla, termos_padrao)
 
 
 class TestIsolamentoDoIdioma(unittest.TestCase):

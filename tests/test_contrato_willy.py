@@ -553,20 +553,47 @@ class TestContratoDoWillyComAsClasses(unittest.TestCase):
         exec(compile(ast.Module(body=nos, type_ignores=[]), CAMINHO_WILLY, "exec"), escopo)
         reformatar = escopo["reformatar_texto"]
 
+        from core.groq_service import LIMITE_DE_ESPERAS_POR_PEDACO, TETO_DE_ESPERA_DA_COTA_S
+
+        progresso = MagicMock()
         groq_service.refine_text.return_value = "Qual é o status do vily."
-        self.assertEqual("Qual é o status do Willy?", reformatar("segue aí", "formal"))
+        self.assertEqual("Qual é o status do Willy?", reformatar("segue aí", "formal", progress_callback=progresso))
         groq_service.refine_text.assert_called_once_with(
-            "segue aí", enabled=True, tone="formal", smart_paragraphing=True, profile="dev", estrito=True)
+            "segue aí", enabled=True, tone="formal", smart_paragraphing=True, profile="dev", estrito=True,
+            progress_callback=progresso, teto_espera_cota_s=TETO_DE_ESPERA_DA_COTA_S,
+            limite_esperas_cota=LIMITE_DE_ESPERAS_POR_PEDACO, aviso_retomada="Willy reformatando...",
+        )
 
         termos = "Termos da pessoa, que ficam como estão: FastAPI, Willy"
         groq_service.translate_to_english.return_value = "Hello vily."
-        self.assertEqual("Hello Willy.", reformatar("bom dia", "translate"))
-        groq_service.translate_to_english.assert_called_once_with("bom dia", extra_context=termos, estrito=True)
+        self.assertEqual("Hello Willy.", reformatar("bom dia", "translate", progress_callback=progresso))
+        groq_service.translate_to_english.assert_called_once_with(
+            "bom dia", extra_context=termos, estrito=True, progress_callback=progresso,
+        )
         groq_service.translate_to_spanish.return_value = "Hola vily."
-        self.assertEqual("Hola Willy.", reformatar("bom dia", "translate_es"))
-        groq_service.translate_to_spanish.assert_called_once_with("bom dia", extra_context=termos, estrito=True)
+        self.assertEqual("Hola Willy.", reformatar("bom dia", "translate_es", progress_callback=progresso))
+        groq_service.translate_to_spanish.assert_called_once_with(
+            "bom dia", extra_context=termos, estrito=True, progress_callback=progresso,
+        )
         with self.assertRaises(ValueError):
             reformatar("bom dia", "pirata")
+
+        # Teste guiado do Guia Inicial nunca dorme esperando cota 429.
+        fn_teste = next(
+            no for no in self.arvore.body
+            if isinstance(no, ast.FunctionDef) and no.name == "capturar_e_testar_ditado"
+        )
+        chamadas_refino = [
+            no for no in ast.walk(fn_teste)
+            if isinstance(no, ast.Call)
+            and isinstance(no.func, ast.Attribute)
+            and no.func.attr == "refine_text"
+        ]
+        self.assertEqual(1, len(chamadas_refino))
+        kws_refino = {kw.arg: kw.value for kw in chamadas_refino[0].keywords}
+        self.assertIn("esperar_cota", kws_refino)
+        self.assertIsInstance(kws_refino["esperar_cota"], ast.Constant)
+        self.assertIs(False, kws_refino["esperar_cota"].value)
 
         ultimo_app = escopo["ultimo_app_externo"]
         self.assertIsNone(ultimo_app())

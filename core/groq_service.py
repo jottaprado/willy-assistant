@@ -64,11 +64,15 @@ _LEGENDAS_NO_FRACO = tuple(re.compile(p) for p in (
     r"\binscrev[\w-]* no (nosso )?canal\b",
 ))
 # Segmento de não-fala: o Whisper acha que não há voz e está inseguro do texto, ou tem certeza de
-# que não há voz; ou repete a mesma frase (compression_ratio alto).
+# que não há voz; ou repete a mesma frase (compression_ratio alto); ou teve confiança extrema baixa.
 _SEM_FALA_COM_DUVIDA, _LOGPROB_DUVIDOSO = 0.65, -0.80
 _SEM_FALA_CERTO = 0.85
 _COMPRESSAO_DE_REPETICAO = 2.4
-# Segmento fraco: não basta para descartar sozinho, mas uma cauda de legenda inventada vem assim.
+_LOGPROB_EXTREMO = -1.35
+_SEM_FALA_COM_LOGPROB_EXTREMO = 0.30
+_MIN_PALAVRAS_LOGPROB_EXTREMO = 4
+# Segmento fraco: não basta para descartar sozinho, mas uma cauda de legenda inventada ou um surto
+# de lista em caixa alta vem assim.
 _SEM_FALA_FRACO, _LOGPROB_FRACO = 0.40, -0.60
 # O resto da lista do prompt no fim do texto: uma maiúscula solta ("K"), ou termos com vírgula
 # terminando nela ("Kennis, P", "and Ritmuss, Kubernetes, P"). Só depois de um fim de frase, ou
@@ -78,6 +82,15 @@ _SEM_FALA_FRACO, _LOGPROB_FRACO = 0.40, -0.60
 _VAZAMENTO_DO_PROMPT = re.compile(
     r"^(?:(?:and|e)\s+)?(?:(?:[A-ZÀ-Ý][\w.\-]*\s*,\s*)+)?[A-Z]$")
 _FIM_DE_FRASE = re.compile(r"(?:[.!?…]\s+|\n+)")
+# Surto de alucinação em lista de termos/siglas em CAIXA ALTA separada por vírgulas (ex.: quando o
+# Whisper perde a voz numa pausa longa e imita o padrão de lista do prompt). Classes disjuntas
+# garantem casamento em tempo linear O(N).
+_PALAVRA_MAIUSCULA = r"[A-ZÀ-Ý][A-Za-zÀ-ÿ0-9\-']*"
+_ITEM_LISTA_ALUCINADA = rf"{_PALAVRA_MAIUSCULA}(?: {_PALAVRA_MAIUSCULA}){{0,2}}"
+_CORRIDA_LISTA_ALUCINADA = re.compile(
+    rf"(?<!\w){_ITEM_LISTA_ALUCINADA}(?:,\s*{_ITEM_LISTA_ALUCINADA}){{5,}}(?!\w)"
+)
+_ALONGAMENTO_DE_LETRA = re.compile(r"([A-Za-zÀ-ÿ])\1{3,}")
 
 
 def _e_legenda(texto: str, fraco: bool = False) -> bool:
@@ -110,14 +123,125 @@ def _repete_frase(texto: str) -> bool:
     return any(n >= 3 for n in trios.values())
 
 
+def _eh_item_caixa_alta(item: str) -> tuple[bool, bool]:
+    """Retorna (eh_caixa_alta, tem_palavra_longa_caixa_alta) para um item de lista."""
+    palavras = re.findall(r"[A-Za-zÀ-ÿ]+", item)
+    if not palavras:
+        return False, False
+    letras = "".join(palavras)
+    if len(letras) < 2 or not letras.isupper():
+        return False, False
+    return True, any(len(p) >= 4 for p in palavras)
+
+
+def _eh_surto_de_lista_itens(itens: list[str], fraco: bool = False) -> bool:
+    """Identifica surto de alucinação em formato de lista de termos/siglas em CAIXA ALTA."""
+    n = len(itens)
+    if n < 6:
+        return False
+    n_caps = 0
+    n_longas = 0
+    alongado = False
+    contagem_itens: Counter[str] = Counter()
+    contagem_palavras: Counter[str] = Counter()
+    for item in itens:
+        caps, longa = _eh_item_caixa_alta(item)
+        if caps:
+            n_caps += 1
+        if longa:
+            n_longas += 1
+        if not alongado and _ALONGAMENTO_DE_LETRA.search(item):
+            alongado = True
+        norm_item = normalize_for_search(item).strip()
+        if len(norm_item) >= 2:
+            contagem_itens[norm_item] += 1
+        for pal in re.findall(r"[a-zà-öø-ÿ]{3,}", norm_item):
+            contagem_palavras[pal] += 1
+
+    if n_caps / n < 0.50:
+        return False
+    max_rep = max(
+        max(contagem_itens.values(), default=0),
+        max(contagem_palavras.values(), default=0),
+    )
+    if n_caps >= 4 and n_longas >= 4 and (alongado or max_rep >= 3):
+        return True
+    min_itens, min_caps, min_longas = (8, 6, 5) if fraco else (12, 8, 7)
+    return n >= min_itens and n_caps >= min_caps and n_longas >= min_longas
+
+
+def _eh_surto_de_lista(texto: str, fraco: bool = False) -> bool:
+    """Verifica se o texto contém uma corrida de alucinação de lista em CAIXA ALTA."""
+    if texto.count(",") < 5:
+        return False
+    for m in _CORRIDA_LISTA_ALUCINADA.finditer(texto):
+        itens = [p.strip() for p in m.group(0).split(",") if p.strip()]
+        if _eh_surto_de_lista_itens(itens, fraco=fraco):
+            return True
+    return False
+
+
+def _remover_surtos_de_alucinacao(texto: str) -> tuple[str, int]:
+    """Remove trechos de surto de lista em CAIXA ALTA preservando a fala antes e depois."""
+    if not texto or texto.count(",") < 5:
+        return texto, 0
+    faixas: list[tuple[int, int]] = []
+    for m in _CORRIDA_LISTA_ALUCINADA.finditer(texto):
+        itens = [p.strip() for p in m.group(0).split(",") if p.strip()]
+        if not _eh_surto_de_lista_itens(itens, fraco=False):
+            continue
+        ini, fim = m.start(), m.end()
+        antes = texto[:ini].rstrip()
+        em_inicio_de_frase = not antes or antes[-1] in ".!?…\n"
+        if em_inicio_de_frase:
+            m_pont = re.match(r"[,;.!?…]+", texto[fim:])
+            if m_pont:
+                fim += m_pont.end()
+        faixas.append((ini, fim))
+    if not faixas:
+        return texto, 0
+
+    partes: list[str] = []
+    cursor = 0
+    for ini, fim in faixas:
+        trecho_antes = texto[cursor:ini]
+        if trecho_antes.rstrip().endswith(","):
+            depois_restante = texto[fim:].lstrip()
+            if not depois_restante or depois_restante[0] in ",.!?…\n":
+                trecho_antes = trecho_antes.rstrip()[:-1]
+        partes.append(trecho_antes)
+        cursor = fim
+    partes.append(texto[cursor:])
+
+    junto = "".join(partes)
+    junto = re.sub(r"[ \t]{2,}", " ", junto)
+    junto = re.sub(r"[ \t]+([.,!?;:])", r"\1", junto)
+    junto = re.sub(r"\n[ \t]+", "\n", junto)
+    return junto.strip(), len(faixas)
+
+
+def sem_surto_de_alucinacao(texto: str) -> str:
+    """Remove surtos de alucinação em lista de CAIXA ALTA sem alterar fala ou listas reais."""
+    return _remover_surtos_de_alucinacao(texto)[0]
+
+
 def segmento_sem_fala(seg: Any) -> bool:
-    """O segmento é ruído, não fala: pelas medidas do próprio Whisper."""
+    """O segmento é ruído, não fala ou alucinação clara: pelas medidas do próprio Whisper."""
     sem_fala = _medida(seg, "no_speech_prob", 0.0)
     logprob = _medida(seg, "avg_logprob", 0.0)
     compressao = _medida(seg, "compression_ratio", 1.0)
-    return ((sem_fala > _SEM_FALA_COM_DUVIDA and logprob < _LOGPROB_DUVIDOSO)
-            or sem_fala > _SEM_FALA_CERTO
-            or (compressao > _COMPRESSAO_DE_REPETICAO and _repete_frase(_texto_do_segmento(seg))))
+    texto = _texto_do_segmento(seg)
+    if sem_fala > _SEM_FALA_COM_DUVIDA and logprob < _LOGPROB_DUVIDOSO:
+        return True
+    if sem_fala > _SEM_FALA_CERTO:
+        return True
+    if compressao > _COMPRESSAO_DE_REPETICAO and _repete_frase(texto):
+        return True
+    if logprob < _LOGPROB_EXTREMO:
+        palavras = re.findall(r"[A-Za-zÀ-ÿ0-9]+", texto)
+        if sem_fala >= _SEM_FALA_COM_LOGPROB_EXTREMO or len(palavras) >= _MIN_PALAVRAS_LOGPROB_EXTREMO:
+            return True
+    return _segmento_fraco(seg) and _eh_surto_de_lista(texto, fraco=True)
 
 
 def _segmento_fraco(seg: Any) -> bool:
@@ -176,16 +300,37 @@ def _sem_legenda_no_fim(texto: str) -> str:
 
 
 def texto_limpo_da_transcricao(resposta: Any) -> str:
-    """O texto do Whisper sem não-fala, sem legenda inventada na cauda, sem o resto do prompt e
-    com o nome do Willy como ele é."""
+    """O texto do Whisper sem não-fala, sem legenda inventada na cauda, sem surtos de lista
+    em caixa alta, sem o resto do prompt e com o nome do Willy como ele é."""
     segmentos = _segmentos_da_resposta(resposta)
+    n_segs = 0
+    n_descartados = 0
+    n_fracos = 0
+    pior_logprob = 0.0
+    max_no_speech = 0.0
+    max_compressao = 1.0
     if segmentos is not None and segmentos:
+        n_segs = len(segmentos)
+        pior_logprob = min(_medida(s, "avg_logprob", 0.0) for s in segmentos)
+        max_no_speech = max(_medida(s, "no_speech_prob", 0.0) for s in segmentos)
+        max_compressao = max(_medida(s, "compression_ratio", 1.0) for s in segmentos)
+        n_fracos = sum(1 for s in segmentos if _segmento_fraco(s))
         falados = [s for s in segmentos if not segmento_sem_fala(s)]
-        texto = "".join(_texto_do_segmento(s) for s in _sem_cauda_de_legenda(falados))
+        mantidos = _sem_cauda_de_legenda(falados)
+        n_descartados = n_segs - len(mantidos)
+        texto = "".join(_texto_do_segmento(s) for s in mantidos)
     else:
         bruto = getattr(resposta, "text", "")
         texto = _sem_legenda_no_fim(bruto.strip() if isinstance(bruto, str) else "")
-    return TextProcessor.normalizar_nome_do_willy(sem_vazamento_do_prompt(texto.strip()))
+    texto, n_surtos = _remover_surtos_de_alucinacao(texto.strip())
+    if n_descartados > 0 or n_fracos > 0 or n_surtos > 0:
+        print(
+            f"[Whisper] segmentos={n_segs} descartados={n_descartados} fracos={n_fracos} "
+            f"surtos={n_surtos} pior_logprob={pior_logprob:.2f} "
+            f"max_no_speech={max_no_speech:.2f} max_compressao={max_compressao:.2f}",
+            file=sys.stderr,
+        )
+    return TextProcessor.normalizar_nome_do_willy(sem_vazamento_do_prompt(texto))
 
 
 # A tradução para o espanhol (o Whisper só traduz para o inglês). Em português: é a língua das
@@ -227,6 +372,8 @@ _PARTE_DE_DURACAO = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|h|m|s)", re.IGNORECASE)
 ESPERA_PADRAO_DA_COTA_S = 20.0
 TETO_DE_ESPERA_DA_COTA_S = 65.0
 LIMITE_DE_ESPERAS_POR_PEDACO = 3
+TETO_DE_ESPERA_DO_REFINO_S = 10.0
+LIMITE_DE_ESPERAS_DO_REFINO = 2
 
 
 def _segundos_do_cabecalho(valor: Any) -> float | None:
@@ -256,6 +403,52 @@ def _espera_da_cota(erro: groq.RateLimitError) -> float:
             if segundos is not None:
                 return segundos
     return ESPERA_PADRAO_DA_COTA_S
+
+
+def _escolher_erro_passageiro(atual: BaseException | None, novo: BaseException) -> BaseException:
+    """Mantém o primeiro erro passageiro da rodada, mas entre dois 429 escolhe o de menor espera."""
+    if atual is None:
+        return novo
+    if (
+        isinstance(atual, groq.RateLimitError)
+        and isinstance(novo, groq.RateLimitError)
+        and _espera_da_cota(novo) < _espera_da_cota(atual)
+    ):
+        return novo
+    return atual
+
+
+def executar_com_espera_de_cota[Ret](
+    chamada: Callable[[], Ret],
+    *,
+    esperar_cota: bool = True,
+    teto_espera_s: float = TETO_DE_ESPERA_DA_COTA_S,
+    limite_esperas: int = LIMITE_DE_ESPERAS_POR_PEDACO,
+    progress_callback: Callable[[str], None] | None = None,
+    aviso_retomada: str | None = None,
+) -> Ret:
+    """Executa `chamada` aguardando a cota em 429 quando dentro do teto e do limite de tentativas.
+
+    Só atua quando todos os modelos de reserva da chamada já falharam com RateLimitError.
+    Erros de rede, 5xx ou 429 acima do teto sobem imediatamente sem dormir.
+    """
+    if not esperar_cota or teto_espera_s <= 0 or limite_esperas <= 1:
+        return chamada()
+    limites_seguidos = 0
+    while True:
+        try:
+            return chamada()
+        except groq.RateLimitError as e:
+            limites_seguidos += 1
+            espera = _espera_da_cota(e)
+            if limites_seguidos >= limite_esperas or espera > teto_espera_s:
+                raise
+            segundos = max(1, math.ceil(espera))
+            if progress_callback:
+                progress_callback(f"Aguardando a cota da Groq ({segundos} s)...")
+            time.sleep(espera)
+            if progress_callback and aviso_retomada:
+                progress_callback(aviso_retomada)
 
 
 def _pedacos_da_traducao(texto: str, limite: int) -> list[tuple[str, str]]:
@@ -589,8 +782,8 @@ class GroqService:
                         modelos.append(modelos_llm.CODER)
                 print(f"[GroqService] {modelo} recusou ({type(e).__name__}); tentando o próximo", file=sys.stderr)
                 ultima = e
-                if passageira is None and isinstance(e, ERROS_PASSAGEIROS):
-                    passageira = e
+                if isinstance(e, ERROS_PASSAGEIROS):
+                    passageira = _escolher_erro_passageiro(passageira, e)
         raise passageira or recusa_vista or ultima
 
     @staticmethod
@@ -794,7 +987,12 @@ class GroqService:
 
     def refine_text(self, text: str, enabled: bool = True, extra_context: str = "",
                     tone: str = "natural", smart_paragraphing: bool = True,
-                    profile: str = "dev", estrito: bool = False) -> str:
+                    profile: str = "dev", estrito: bool = False,
+                    progress_callback: Callable[[str], None] | None = None,
+                    esperar_cota: bool = True,
+                    teto_espera_cota_s: float = TETO_DE_ESPERA_DO_REFINO_S,
+                    limite_esperas_cota: int = LIMITE_DE_ESPERAS_DO_REFINO,
+                    aviso_retomada: str = "Willy refinando texto...") -> str:
         """
         Utiliza um LLM da Groq para remover hesitações e disfluências,
         aplicando o tom de saída configurado, parágrafos inteligentes, perfil ativo (Dev/Executivo/Puro)
@@ -871,10 +1069,17 @@ class GroqService:
             system_prompt += f"\n\nContexto do aplicativo ativo:\n{extra_context}"
 
         try:
-            polido = self.completar_com_reserva(client, [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": f"<transcricao>\n{text}\n</transcricao>"}
-            ], temperature=0.0, max_tokens=1024, timeout=4.5, entrada=text)
+            polido = executar_com_espera_de_cota(
+                lambda: self.completar_com_reserva(client, [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": f"<transcricao>\n{text}\n</transcricao>"}
+                ], temperature=0.0, max_tokens=1024, timeout=4.5, entrada=text),
+                esperar_cota=esperar_cota,
+                teto_espera_s=teto_espera_cota_s,
+                limite_esperas=limite_esperas_cota,
+                progress_callback=progress_callback,
+                aviso_retomada=aviso_retomada,
+            )
             polido = _sem_tags_de_transcricao(polido, text)
             if polido and len(polido) > 1:
                 if polido.startswith('"') and polido.endswith('"') and len(polido) > 2:
@@ -890,7 +1095,10 @@ class GroqService:
             raise FalhaDoLLM("refino", text, causa)
         return text
 
-    def transform_text(self, base_text: str, instruction: str, estrito: bool = False) -> str:
+    def transform_text(self, base_text: str, instruction: str, estrito: bool = False,
+                       progress_callback: Callable[[str], None] | None = None,
+                       esperar_cota: bool = True,
+                       aviso_retomada: str = "Willy transformando seleção com IA...") -> str:
         """
         Transforma cirurgicamente um texto selecionado com base na instrução falada pelo usuário.
         Ex: 'traduza para espanhol', 'resuma em 3 bullets', 'converta para typescript', 'torne mais formal'.
@@ -917,11 +1125,16 @@ class GroqService:
         user_content = f"--- TEXTO ORIGINAL SELECIONADO ---\n{base_text}\n\n--- INSTRUÇÃO DO USUÁRIO ---\n{instruction}"
 
         try:
-            transformado = self.completar_com_reserva(client, [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content}
-            ], temperature=0.1, max_tokens=2048, timeout=8.0, entrada=base_text,
-                aceitar_recusa_entre_familias=True)
+            transformado = executar_com_espera_de_cota(
+                lambda: self.completar_com_reserva(client, [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_content}
+                ], temperature=0.1, max_tokens=2048, timeout=8.0, entrada=base_text,
+                    aceitar_recusa_entre_familias=True),
+                esperar_cota=esperar_cota,
+                progress_callback=progress_callback,
+                aviso_retomada=aviso_retomada,
+            )
             if transformado:
                 if transformado.startswith('"""') and transformado.endswith('"""') and len(transformado) > 6:
                     transformado = transformado[3:-3].strip()
@@ -1003,29 +1216,20 @@ class GroqService:
                     if isinstance(existente, str) and existente.strip():
                         partes.append(existente + separador)
                         continue
-                    limites_seguidos = 0
-                    while True:
-                        try:
-                            traduzido = _sem_aspas_em_volta(self.completar_com_reserva(client, [
+                    traduzido = _sem_aspas_em_volta(
+                        executar_com_espera_de_cota(
+                            lambda p=pedaco: self.completar_com_reserva(client, [
                                 {"role": "system", "content": sistema},
-                                {"role": "user", "content": pedaco},
-                            ], temperature=0.2, max_tokens=len(pedaco) // 3 + 256, timeout=20.0, inteira=True), pedaco)
-                            fb = self.fallback_429_recente()
-                            if fb is not None and fallback_traducao is None:
-                                fallback_traducao = fb
-                            break
-                        except groq.RateLimitError as e:
-                            limites_seguidos += 1
-                            espera = _espera_da_cota(e)
-                            if (limites_seguidos >= LIMITE_DE_ESPERAS_POR_PEDACO
-                                    or espera > TETO_DE_ESPERA_DA_COTA_S):
-                                raise
-                            segundos = max(1, math.ceil(espera))
-                            if progress_callback:
-                                progress_callback(f"Aguardando a cota da Groq ({segundos} s)...")
-                            time.sleep(espera)
-                            if progress_callback:
-                                progress_callback(aviso_traduzindo)
+                                {"role": "user", "content": p},
+                            ], temperature=0.2, max_tokens=len(p) // 3 + 256, timeout=20.0, inteira=True),
+                            progress_callback=progress_callback,
+                            aviso_retomada=aviso_traduzindo,
+                        ),
+                        pedaco,
+                    )
+                    fb = self.fallback_429_recente()
+                    if fb is not None and fallback_traducao is None:
+                        fallback_traducao = fb
                     if not traduzido:
                         # Metade traduzida e o resto faltando seria pior que o português
                         # inteiro, com o aviso.
@@ -1049,7 +1253,10 @@ class GroqService:
             raise FalhaDoLLM(etapa, text, causa)
         return text
 
-    def summarize_meeting(self, transcription_text: str, estrito: bool = False) -> str:
+    def summarize_meeting(self, transcription_text: str, estrito: bool = False,
+                          progress_callback: Callable[[str], None] | None = None,
+                          esperar_cota: bool = True,
+                          aviso_retomada: str = "Willy gerando Ata Executiva...") -> str:
         """
         Transforma a transcrição contínua de uma reunião em uma Ata Executiva altamente estruturada
         com tópicos, decisões chave e action items.
@@ -1080,10 +1287,15 @@ class GroqService:
         )
 
         try:
-            resumo = self.completar_com_reserva(client, [
-                {"role": "system", "content": prompt_sistema},
-                {"role": "user", "content": transcription_text}
-            ], temperature=0.1, max_tokens=2048, timeout=18.0)
+            resumo = executar_com_espera_de_cota(
+                lambda: self.completar_com_reserva(client, [
+                    {"role": "system", "content": prompt_sistema},
+                    {"role": "user", "content": transcription_text}
+                ], temperature=0.1, max_tokens=2048, timeout=18.0),
+                esperar_cota=esperar_cota,
+                progress_callback=progress_callback,
+                aviso_retomada=aviso_retomada,
+            )
             if resumo and len(resumo) > 20:
                 return f"{resumo}\n\n---\n\n## 📜 Transcrição na Íntegra\n\n{transcription_text.strip()}"
             causa = None
@@ -1095,7 +1307,10 @@ class GroqService:
             raise FalhaDoLLM("ata", transcription_text, causa)
         return transcription_text
 
-    def generate_agent_prompt(self, user_intent: str, extra_context: str = "", estrito: bool = False) -> str:
+    def generate_agent_prompt(self, user_intent: str, extra_context: str = "", estrito: bool = False,
+                              progress_callback: Callable[[str], None] | None = None,
+                              esperar_cota: bool = True,
+                              aviso_retomada: str = "Willy estruturando Missão de Agente (/goal)...") -> str:
         """
         Transforma uma ideia, anotação ou fala informal em uma Especificação Executiva de Missão
         para Agentes Autônomos de IA com a estrutura /goal, /loop, /maestro, fases e protocolo de reporte.
@@ -1141,55 +1356,76 @@ class GroqService:
         if extra_context:
             system_prompt += f"\n\nCONTEXTO DO AMBIENTE / ARQUIVOS ATIVOS:\n{extra_context}"
 
-        self._local.fallback_429 = None
-        modelos_tentativa = list(modelos_llm.ordem_de_tentativa(self.llm_model))
-
-        inicio = time.monotonic()
-        ultima_causa: BaseException | None = None
-        passageira: BaseException | None = None
-        teve_429 = False
         # Sem as novas tentativas do SDK: com o orçamento aqui, quem decide repetir é este laço.
         cliente = client.with_options(max_retries=0)
-        i = 0
-        while i < len(modelos_tentativa):
-            mod = modelos_tentativa[i]
-            i += 1
-            restante = self.ORCAMENTO_PROMPT_S - (time.monotonic() - inicio)
-            if restante <= 1.0:
-                print(f"[GroqService] Orçamento de {self.ORCAMENTO_PROMPT_S:.0f}s do prompt de agente esgotado",
-                      file=sys.stderr)
-                if passageira is None:
-                    passageira = TimeoutError(
-                        f"Orçamento de {self.ORCAMENTO_PROMPT_S:.0f}s do prompt de agente esgotado"
-                    )
-                break
-            try:
-                prompt_gerado = self.completar(cliente, mod, [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_intent}
-                ], temperature=0.2, max_tokens=750, timeout=min(20.0, restante))
-                if eh_recusa_do_llm(prompt_gerado, user_intent):
-                    raise RecusaDoLLM(mod, prompt_gerado)
-                if prompt_gerado and len(prompt_gerado) > 30:
-                    if teve_429 and mod != modelos_tentativa[0]:
-                        self._local.fallback_429 = (modelos_tentativa[0], mod)
-                    return prompt_gerado
-            except _ERROS_DE_REDE:
-                # Sem rede: o pipeline trata como "sem internet", guarda o áudio na fila e oferece
-                # o reenvio, em vez de esperar os outros modelos falharem igual.
-                raise
-            except Exception as e:  # noqa: BLE001 — fronteira defensiva: falha de modelo na cadeia de fallback
-                if isinstance(e, groq.RateLimitError):
-                    teve_429 = True
-                if isinstance(e, RecusaDoLLM) and modelos_llm.CODER not in modelos_tentativa:
-                    modelos_tentativa.append(modelos_llm.CODER)
-                print(f"[GroqService] Tentativa com {mod} falhou ({e}), tentando fallback...", file=sys.stderr)
-                ultima_causa = e
-                if passageira is None and isinstance(e, ERROS_PASSAGEIROS):
-                    passageira = e
+        ultima_causa: BaseException | None = None
+        passageira_final: BaseException | None = None
+
+        def _tentar_uma_vez() -> str | None:
+            nonlocal ultima_causa, passageira_final
+            self._local.fallback_429 = None
+            modelos_tentativa = list(modelos_llm.ordem_de_tentativa(self.llm_model))
+            inicio = time.monotonic()
+            ultima_local: BaseException | None = None
+            passageira_local: BaseException | None = None
+            teve_429 = False
+            i = 0
+            while i < len(modelos_tentativa):
+                mod = modelos_tentativa[i]
+                i += 1
+                restante = self.ORCAMENTO_PROMPT_S - (time.monotonic() - inicio)
+                if restante <= 1.0:
+                    print(f"[GroqService] Orçamento de {self.ORCAMENTO_PROMPT_S:.0f}s do prompt de agente esgotado",
+                          file=sys.stderr)
+                    if passageira_local is None:
+                        passageira_local = TimeoutError(
+                            f"Orçamento de {self.ORCAMENTO_PROMPT_S:.0f}s do prompt de agente esgotado"
+                        )
+                    break
+                try:
+                    prompt_gerado = self.completar(cliente, mod, [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_intent}
+                    ], temperature=0.2, max_tokens=750, timeout=min(20.0, restante))
+                    if eh_recusa_do_llm(prompt_gerado, user_intent):
+                        raise RecusaDoLLM(mod, prompt_gerado)
+                    if prompt_gerado and len(prompt_gerado) > 30:
+                        if teve_429 and mod != modelos_tentativa[0]:
+                            self._local.fallback_429 = (modelos_tentativa[0], mod)
+                        return prompt_gerado
+                except _ERROS_DE_REDE:
+                    # Sem rede: o pipeline trata como "sem internet", guarda o áudio na fila e oferece
+                    # o reenvio, em vez de esperar os outros modelos falharem igual.
+                    raise
+                except Exception as e:  # noqa: BLE001 — fronteira defensiva: falha de modelo na cadeia de fallback
+                    if isinstance(e, groq.RateLimitError):
+                        teve_429 = True
+                    if isinstance(e, RecusaDoLLM) and modelos_llm.CODER not in modelos_tentativa:
+                        modelos_tentativa.append(modelos_llm.CODER)
+                    print(f"[GroqService] Tentativa com {mod} falhou ({e}), tentando fallback...", file=sys.stderr)
+                    ultima_local = e
+                    if isinstance(e, ERROS_PASSAGEIROS):
+                        passageira_local = _escolher_erro_passageiro(passageira_local, e)
+            ultima_causa = ultima_local
+            passageira_final = passageira_local
+            if isinstance(passageira_local, groq.RateLimitError):
+                raise passageira_local
+            return None
+
+        try:
+            resultado = executar_com_espera_de_cota(
+                _tentar_uma_vez,
+                esperar_cota=esperar_cota,
+                progress_callback=progress_callback,
+                aviso_retomada=aviso_retomada,
+            )
+            if resultado:
+                return resultado
+        except groq.RateLimitError as e:
+            passageira_final = e
 
         if estrito:
-            causa = passageira or ultima_causa
+            causa = passageira_final or ultima_causa
             if isinstance(causa, ERROS_PASSAGEIROS):
                 # 429, 5xx ou orçamento esgotado na cadeia: o mesmo áudio passa depois, como no resto do pipeline.
                 raise causa

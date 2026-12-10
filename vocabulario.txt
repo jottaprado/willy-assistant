@@ -13,63 +13,31 @@
 # O assistente
 Willy
 
-# Linguagens & Frameworks
+# Linguagens, Frameworks & Dados
 TypeScript
 JavaScript
 Python
 React
 Next.js
-Vue
-Angular
 TailwindCSS
 Node.js
 Docker
 Kubernetes
-
-# Desenvolvimento & Arquitetura
-API
-endpoint
-webhook
-middleware
-backend
-frontend
-fullstack
-microservices
-database
 PostgreSQL
 MongoDB
 Redis
-SQL
 GraphQL
 
-# Ferramentas & Versionamento
-Git
+# Ferramentas & IA
 GitHub
-pull request
-PR
-commit
-merge
-branch
-rebase
-deploy
-CI/CD
-VS Code
+webhook
 Antigravity
 Cursor
-
-# Inteligência Artificial & LLMs
 Groq
 Whisper
-Llama
 OpenAI
 Claude
 Gemini
-prompt
-token
-context window
-fine-tuning
-RAG
-embedding
 
 # Adicione seus termos e nomes personalizados aqui embaixo:
 
