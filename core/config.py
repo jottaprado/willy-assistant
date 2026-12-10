@@ -106,29 +106,25 @@ def criar_env_do_template() -> None:
 # "Willy" primeiro: é o nome do assistente, e fora do vocabulário o Whisper escrevia "Weeley" e
 # "Willi". O corte do orçamento tira o fim da base; com o vocabulário da pessoa cheio, a base
 # inteira sai, e por isso o get_prompt_context também o põe entre os termos dela.
+# Mantido enxuto e sem cadeias de siglas em CAIXA ALTA (API, SQL, HTML, CSS, JSON, PR), que o
+# Whisper v3 já reconhece e que induziam alucinação em lista de siglas durante pausas longas.
 DEV_PROMPT_CONTEXT = (
-    "Vocabulário técnico de programação e desenvolvimento de software: "
-    "Willy, TypeScript, JavaScript, Python, API, async, await, Docker, SQL, Git, GitHub, "
-    "bug, frontend, backend, endpoint, deploy, CSS, HTML, React, Node, JSON, return, "
-    "function, pull request, PR, merge, commit, branch, test, class, interface, enum, "
-    "payload, token, database, webhook, middleware, websocket, cache, route, query."
+    "Vocabulário técnico de programação: "
+    "Willy, TypeScript, JavaScript, Python, Docker, GitHub, React, Node, "
+    "backend, frontend, deploy, webhook."
 )
 
 # O cabeçalho em português: o "Bilingual software, tech and business vocabulary:" em inglês
 # induzia o Whisper a trocar de idioma nas pausas de um ditado em português.
 DEV_PROMPT_CONTEXT_BILINGUAL = (
     f"{DEV_PROMPT_CONTEXT} "
-    "Vocabulário bilíngue de software, tecnologia e negócios: "
-    "meeting, feedback, schedule, budget, deadline, roadmap, sprint, pipeline, release."
+    "Vocabulário bilíngue: roadmap, sprint, pipeline, release."
 )
 
 DEV_PROMPT_CONTEXT_EN = (
-    "Technical programming, software development, and professional vocabulary: "
-    "Willy, TypeScript, JavaScript, Python, API, async, await, Docker, SQL, Git, GitHub, "
-    "bug, frontend, backend, endpoint, deploy, CSS, HTML, React, Node, JSON, return, "
-    "function, pull request, PR, merge, commit, branch, test, class, interface, enum, "
-    "payload, token, database, webhook, middleware, websocket, cache, route, query, "
-    "meeting, schedule, feedback, sprint, backlog, release, architecture."
+    "Technical programming vocabulary: "
+    "Willy, TypeScript, JavaScript, Python, Docker, GitHub, React, Node, "
+    "backend, frontend, deploy, webhook, pipeline, release."
 )
 
 SAMPLE_RATE = 16000
