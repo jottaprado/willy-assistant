@@ -604,6 +604,66 @@ class TestTabSettings(unittest.TestCase):
         self.assertIn("falha browser", logs)
         self.assertIn("falha navegar atalhos", logs)
 
+    def test_seletor_modelo_whisper_carrega_salva_e_propaga_no_willy(self):
+        """Seletor de modelo Whisper nos Ajustes carrega, salva GROQ_MODEL e propaga no willy.py."""
+        from tests.test_perfil_seguro import _funcao_do_willy
+        from ui.tabs.tab_settings import MODELOS_WHISPER_NA_TELA
+
+        dados_salvos = []
+        tab = build_tab_settings(self.root, callbacks={
+            "get_app_rules": list,
+            "on_save_settings": lambda d: dados_salvos.append(d),
+        })
+        self.addCleanup(lambda: tab.winfo_exists() and tab.destroy())
+
+        self.assertTrue(hasattr(tab, "seg_modelo_whisper"))
+        self.assertEqual(
+            {"whisper-large-v3-turbo", "whisper-large-v3"},
+            set(MODELOS_WHISPER_NA_TELA.values()),
+        )
+
+        # Padrao e Turbo; recarregar com whisper-large-v3 seleciona Preciso; desconhecido volta ao Turbo.
+        self.assertIn("Turbo", tab.seg_modelo_whisper.get())
+        tab.recarregar_dados({"whisper_model": "whisper-large-v3"})
+        self.assertIn("Preciso", tab.seg_modelo_whisper.get())
+
+        tab.salvar_configuracoes()
+        self.assertEqual("whisper-large-v3", dados_salvos[-1]["GROQ_MODEL"])
+
+        tab.recarregar_dados({"whisper_model": "modelo-qualquer-desconhecido"})
+        self.assertIn("Turbo", tab.seg_modelo_whisper.get())
+        tab.salvar_configuracoes()
+        self.assertEqual("whisper-large-v3-turbo", dados_salvos[-1]["GROQ_MODEL"])
+
+        # dashboard_save_settings e importar_perfil propagam GROQ_MODEL para groq_service.set_model.
+        cfg_mock = MagicMock(
+            groq_api_key="gsk_ok",
+            model="whisper-large-v3",
+            llm_model="openai/gpt-oss-120b",
+            audio_device=None,
+            system_audio_device=None,
+            mic_gain=1.0,
+            whisper_mode=False,
+            wake_word_enabled=False,
+        )
+        groq_mock = MagicMock()
+        pipeline_mock = MagicMock()
+        pipeline_mock.fila.__len__.return_value = 0
+        salvar = _funcao_do_willy(
+            "dashboard_save_settings",
+            config_mgr=cfg_mock,
+            groq_service=groq_mock,
+            audio_mgr=MagicMock(is_recording=False),
+            hotkey_orchestrator=None,
+            sincronizar_bandeja=MagicMock(),
+            pill=MagicMock(),
+            safe_dispatch_ui=MagicMock(),
+            transcription_pipeline=pipeline_mock,
+            atualizar_ui=MagicMock(),
+        )
+        salvar({"GROQ_MODEL": "whisper-large-v3"})
+        groq_mock.set_model.assert_called_once_with("whisper-large-v3")
+
 
 if __name__ == "__main__":
     unittest.main()

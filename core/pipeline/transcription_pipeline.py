@@ -28,7 +28,13 @@ import httpx
 
 from core import modelos_llm
 from core.actions import ActionManager
-from core.audio_processing.dsp import fatiar_audio_para_whisper
+from core.audio_processing.dsp import (
+    LIMITE_DITADO_SEM_FATIAR_S,
+    MAX_BLOCO_DITADO_S,
+    MAX_DURACAO_FATIAMENTO_DITADO_S,
+    fatiar_audio_para_whisper,
+    fatiar_wav_ditado_em_pausas,
+)
 from core.config import FAILED_AUDIO_PATH, USER_DATA_DIR
 from core.context import ContextManager
 from core.groq_service import FalhaDoLLM, RecusaDoLLM
@@ -835,7 +841,7 @@ class TranscriptionPipeline:
         if modo == "translate_es":
             # O Whisper só traduz para o inglês: o espanhol sai da fala transcrita em português,
             # limpa e com os comandos de voz ("nova linha") já aplicados, pelo LLM.
-            if tamanho_bytes > _LIMITE_SEM_FATIAR:
+            if tamanho_bytes > _LIMITE_SEM_FATIAR or self._ditado_deve_fatiar(wav_buf, context):
                 texto_bruto = self._transcrever_whisper(wav_buf, tamanho_bytes, context, "Fatiando tradução longa...")
             else:
                 # O áudio curto também guarda a transcrição como bloco: se a tradução cair na fila,
@@ -1000,14 +1006,51 @@ class TranscriptionPipeline:
         depois da vírgula ("Liguei pra operadora, Claro não atende")."""
         return TextProcessor.clean_filler_words(texto, self.config_mgr.get_vocab_terms())
 
+    @staticmethod
+    def _ditado_deve_fatiar(wav_buf: io.BytesIO, context: PipelineContext) -> bool:
+        """Indica se um áudio <= _LIMITE_SEM_FATIAR deve ser fatiado em pausas (<28 s)."""
+        if context.modo == "meeting":
+            return False
+        pos_ant = wav_buf.tell()
+        wav_buf.seek(0)
+        dur_s = _segundos_do_wav(wav_buf.getvalue())
+        wav_buf.seek(pos_ant)
+        return (
+            dur_s is not None
+            and LIMITE_DITADO_SEM_FATIAR_S < dur_s <= MAX_DURACAO_FATIAMENTO_DITADO_S
+        )
+
     def _transcrever_whisper(self, wav_buf: io.BytesIO, tamanho_bytes: int, context: PipelineContext,
                              aviso_do_fatiamento: str, traduzir: bool = False) -> str:
-        """O Whisper no áudio inteiro, ou em blocos de 10 min acima de _LIMITE_SEM_FATIAR, em
-        qualquer modo. Cada bloco transcrito vai para self._blocos assim que sai: numa falha que
-        passa (rede, 429, 5xx), eles ficam ao lado do item da fila (_tratar_erro), e o reenvio
-        transcreve só os que faltam. `traduzir`: a tradução para o inglês, bloco a bloco."""
+        """O Whisper no áudio inteiro, em blocos balanceados (<28 s) para ditados entre 28 s e 210 s,
+        ou em blocos de 10 min acima de _LIMITE_SEM_FATIAR. Cada bloco transcrito vai para
+        self._blocos assim que sai: numa falha que passa (rede, 429, 5xx), eles ficam ao lado do
+        item da fila (_tratar_erro), e o reenvio transcreve só os que faltam."""
         prompt, idioma = self.config_mgr.get_prompt_context(), self.config_mgr.input_language
         if tamanho_bytes <= _LIMITE_SEM_FATIAR:
+            if self._ditado_deve_fatiar(wav_buf, context):
+                chunks = fatiar_wav_ditado_em_pausas(
+                    wav_buf,
+                    limite_sem_fatiar_s=LIMITE_DITADO_SEM_FATIAR_S,
+                    max_bloco_s=MAX_BLOCO_DITADO_S,
+                    usar_silero=bool(getattr(self.config_mgr, "silero_vad", True)),
+                )
+                if len(chunks) > 1:
+                    def _prog_ditado(cur, tot):
+                        self._notificar_ui("processing", f"Transcrevendo bloco {cur} de {tot}...")
+
+                    ja = self.fila.ler_blocos(context.retry_path) if context.retry_path else {}
+                    self._blocos = dict(ja)
+                    return self.groq_service.transcribe_chunks(
+                        chunks,
+                        prompt,
+                        progress_callback=_prog_ditado,
+                        ja_transcritos=ja,
+                        ao_transcrever=self._blocos.__setitem__,
+                        language=idioma,
+                        traduzir=traduzir,
+                        separador=" ",
+                    )
             if traduzir:
                 return self.groq_service.translate(wav_buf, prompt)
             return self.groq_service.transcribe(wav_buf, prompt, language=idioma)

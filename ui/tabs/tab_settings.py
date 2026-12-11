@@ -17,6 +17,7 @@ import customtkinter as ctk
 from core import modelos_llm
 from core.audio import SAMPLE_RATE, negociar_stream
 from core.audio_processing.vad import compute_rms
+from core.config import WHISPER_MODELO_PADRAO, WHISPER_MODELO_PRECISO
 from core.hotkey import (
     HOTKEYS_PADRAO,
     conflito_interno,
@@ -70,6 +71,14 @@ MODELOS_NA_TELA = {
     "💻 Coder (Qwen 3.8 27B)": modelos_llm.CODER,
 }
 ROTULO_DO_PADRAO = next(r for r, m in MODELOS_NA_TELA.items() if m == modelos_llm.PADRAO)
+
+MODELOS_WHISPER_NA_TELA = {
+    "⚡ Turbo (Whisper v3 Turbo)": WHISPER_MODELO_PADRAO,
+    "🎯 Preciso (Whisper v3)": WHISPER_MODELO_PRECISO,
+}
+ROTULO_WHISPER_PADRAO = next(
+    r for r, m in MODELOS_WHISPER_NA_TELA.items() if m == WHISPER_MODELO_PADRAO
+)
 
 
 class SettingsTab(ctk.CTkScrollableFrame):
@@ -507,6 +516,28 @@ class SettingsTab(ctk.CTkScrollableFrame):
         )
         self.seg_posicao.set("Rodapé Central (Padrão)")
         self.seg_posicao.pack(anchor="w", padx=16, pady=(0, 16), fill="x")
+
+        # 5. Modelo Whisper (Transcrição de Voz)
+        c_whisper = ctk.CTkFrame(self, fg_color=APPLE_BG_CARD, corner_radius=12, border_width=1, border_color=APPLE_BORDER_CARD)
+        c_whisper.pack(fill="x", pady=6)
+        ctk.CTkLabel(c_whisper, text="Modelo de Transcrição de Voz (Whisper)", font=ctk.CTkFont(family=FONT_FAMILY, size=14, weight="bold"), text_color=APPLE_TEXT_PRIMARY).pack(anchor="w", padx=16, pady=(14, 2))
+        ctk.CTkLabel(c_whisper, text="Escolha entre Turbo (padrão) ou Preciso (Whisper v3 completo, 32 camadas de decodificador, mais estável em português e siglas):", font=ctk.CTkFont(family=FONT_FAMILY, size=11), text_color=APPLE_TEXT_SECONDARY, wraplength=620, justify="left").pack(anchor="w", padx=16, pady=(0, 10))
+
+        self.seg_modelo_whisper = ctk.CTkSegmentedButton(
+            c_whisper,
+            values=list(MODELOS_WHISPER_NA_TELA),
+            corner_radius=10,
+            height=32,
+            fg_color=APPLE_SEGMENT_BG,
+            selected_color=APPLE_ACCENT,
+            selected_hover_color=APPLE_ACCENT_HOVER,
+            unselected_color=APPLE_SEGMENT_BG,
+            unselected_hover_color=APPLE_BG_HOVER,
+            text_color=APPLE_TEXT_PRIMARY,
+            font=ctk.CTkFont(family=FONT_FAMILY, size=12),
+        )
+        self.seg_modelo_whisper.set(ROTULO_WHISPER_PADRAO)
+        self.seg_modelo_whisper.pack(anchor="w", padx=16, pady=(0, 14), fill="x")
 
         # 5. Modelo LLM
         c_modelo = ctk.CTkFrame(self, fg_color=APPLE_BG_CARD, corner_radius=12, border_width=1, border_color=APPLE_BORDER_CARD)
@@ -1289,6 +1320,11 @@ class SettingsTab(ctk.CTkScrollableFrame):
             "SILERO_VAD": self.switch_silero_vad.get() == 1 if hasattr(self, "switch_silero_vad") else True,
             "WAKE_WORD_ENABLED": self.switch_wake_word.get() == 1 if hasattr(self, "switch_wake_word") else False,
             "PILL_POSITION": pos_map.get(self.seg_posicao.get(), "centro_inferior"),
+            "GROQ_MODEL": (
+                MODELOS_WHISPER_NA_TELA.get(self.seg_modelo_whisper.get(), WHISPER_MODELO_PADRAO)
+                if hasattr(self, "seg_modelo_whisper")
+                else WHISPER_MODELO_PADRAO
+            ),
             "GROQ_LLM_MODEL": model_map.get(self.seg_modelo.get(), modelos_llm.PADRAO),
             "AUDIO_DEVICE": dev_idx,
             "SYSTEM_AUDIO_DEVICE": sys_dev_idx,
@@ -1417,6 +1453,15 @@ class SettingsTab(ctk.CTkScrollableFrame):
                 "seguir_cursor": "Seguir Cursor do Mouse",
             }
             self.seg_posicao.set(pos_rev.get(cfg.get("pill_position", "centro_inferior"), "Rodapé Central (Padrão)"))
+
+            if hasattr(self, "seg_modelo_whisper"):
+                cur_whisper = cfg.get("whisper_model", WHISPER_MODELO_PADRAO)
+                self.seg_modelo_whisper.set(
+                    next(
+                        (rotulo for rotulo, modelo in MODELOS_WHISPER_NA_TELA.items() if modelo == cur_whisper),
+                        ROTULO_WHISPER_PADRAO,
+                    )
+                )
 
             cur_model = cfg.get("llm_model", modelos_llm.PADRAO)
             # Um modelo fora da lista (posto à mão no .env) aparece como Smart, o padrão.

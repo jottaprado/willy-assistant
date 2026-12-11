@@ -376,6 +376,8 @@ def callback_audio(indata, frames, time_info, status):
         return
 
     audio_mgr.append_audio(indata)
+    if status and hasattr(audio_mgr, "registrar_status_audio"):
+        audio_mgr.registrar_status_audio(status)
     volume = audio_mgr.compute_rms(indata)
     taxa = getattr(audio_mgr, "actual_sample_rate", audio_mgr.sample_rate)
     audio_mgr.update_noise_floor(volume, len(indata) / taxa if taxa else None)
@@ -1302,6 +1304,8 @@ def dashboard_save_settings(dados):
     chave_antes = config_mgr.groq_api_key
     config_mgr.save_settings(dados)
     groq_service.set_api_key(config_mgr.groq_api_key)
+    if "GROQ_MODEL" in dados:
+        groq_service.set_model(config_mgr.model)
     if "GROQ_LLM_MODEL" in dados:
         groq_service.set_llm_model(config_mgr.llm_model)
     if "AUDIO_DEVICE" in dados:
@@ -1483,6 +1487,7 @@ def importar_perfil(caminho: str) -> bool:
     # Os campos que dashboard_save_settings aplica no processo vivo (a chave da Groq ele
     # aplica sempre).
     dashboard_save_settings({
+        "GROQ_MODEL": config_mgr.model,
         "GROQ_LLM_MODEL": config_mgr.llm_model,
         "AUDIO_DEVICE": config_mgr.audio_device,
         "SYSTEM_AUDIO_DEVICE": config_mgr.system_audio_device,
@@ -1799,6 +1804,7 @@ def main():
             "private_mode": config_mgr.private_mode,
             "outputs_dir": config_mgr.outputs_dir,
             "pill_position": config_mgr.pill_position,
+            "whisper_model": config_mgr.model,
             "llm_model": config_mgr.llm_model,
             "audio_device": config_mgr.audio_device,
             "system_audio_device": config_mgr.system_audio_device,

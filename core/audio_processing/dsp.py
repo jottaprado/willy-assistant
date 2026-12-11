@@ -3,6 +3,8 @@ Processamento Digital de Sinal (DSP): reamostragem linear, padding e exportaçã
 """
 
 import io
+import math
+import threading
 from collections.abc import Callable
 
 import numpy as np
@@ -45,6 +47,18 @@ _QUADROS_DE_UM_TRECHO = 3
 _ZONA_DO_CLIQUE_S = 0.25
 _SILENCIO_DEPOIS_DO_CLIQUE_S = 0.3
 _TETO_DO_RUIDO = 0.05  # o ruído não sobe acima disso com a normalização
+
+# Fatiamento balanceado de ditados acima de 28 s (abaixo da janela nativa de 30 s do Whisper):
+# evita o corte cego de 30 s no servidor da Groq sem multiplicar requisições em reuniões longas.
+LIMITE_DITADO_SEM_FATIAR_S = 28.0
+MAX_BLOCO_DITADO_S = 26.0
+MAX_DURACAO_FATIAMENTO_DITADO_S = 210.0
+MIN_BLOCO_DITADO_S = 8.0
+_JANELA_BUSCA_PAUSA_DITADO_S = 4.0
+_JANELA_SILERO_AMOSTRAS = 512
+_SILERO_FATIADOR_LOCK = threading.Lock()
+_SILERO_FATIADOR: object | None = None
+_SILERO_FATIADOR_FALHOU = False
 
 
 def reamostrar(audio: np.ndarray, taxa_origem: int, taxa_destino: int) -> np.ndarray:
@@ -493,4 +507,184 @@ def fatiar_audio_para_whisper(
     audio_data = para_taxa_whisper(audio_data, sr)
     dividir = fatiador or split_audio_into_chunks
     return dividir(audio_data, chunk_seconds=chunk_seconds, sample_rate=TAXA_WHISPER)
+
+
+def _obter_silero_fatiador(fabrica_silero: Callable[[], object] | None = None):
+    """Retorna (modelo, usar_lock) para pontuar pausas sem disputar o PorteiroSilero da captura."""
+    global _SILERO_FATIADOR, _SILERO_FATIADOR_FALHOU
+    if fabrica_silero is not None:
+        return fabrica_silero(), False
+    with _SILERO_FATIADOR_LOCK:
+        if _SILERO_FATIADOR is not None:
+            return _SILERO_FATIADOR, True
+        if _SILERO_FATIADOR_FALHOU:
+            return None, False
+        try:
+            from silero_vad_lite import SileroVAD
+
+            _SILERO_FATIADOR = SileroVAD(TAXA_WHISPER)
+            return _SILERO_FATIADOR, True
+        except Exception:  # noqa: BLE001 — fronteira defensiva: fallback para RMS se Silero/ONNX indisponível
+            _SILERO_FATIADOR_FALHOU = True
+            return None, False
+
+
+def _pontuar_silero_por_bloco(
+    trecho: np.ndarray,
+    blk_size: int,
+    fabrica_silero: Callable[[], object] | None = None,
+) -> list[float] | None:
+    """Calcula probabilidade média de voz (0..1) por sub-bloco de `blk_size` amostras a 16 kHz."""
+    try:
+        modelo, usar_lock = _obter_silero_fatiador(fabrica_silero)
+        if modelo is None:
+            return None
+        mono = np.ascontiguousarray(trecho, dtype=np.float32)
+        if not np.all(np.isfinite(mono)):
+            mono = np.nan_to_num(mono, copy=True, nan=0.0, posinf=0.0, neginf=0.0)
+        janela = int(getattr(modelo, "window_size_samples", _JANELA_SILERO_AMOSTRAS) or _JANELA_SILERO_AMOSTRAS)
+
+        def _executar() -> list[float]:
+            modelo.reset()
+            probs_janelas: list[float] = []
+            for pos in range(0, len(mono) - janela + 1, janela):
+                p = float(modelo.process(memoryview(mono[pos : pos + janela])))
+                probs_janelas.append(p if math.isfinite(p) else 0.0)
+            return probs_janelas
+
+        if usar_lock:
+            with _SILERO_FATIADOR_LOCK:
+                probs_janelas = _executar()
+        else:
+            probs_janelas = _executar()
+
+        if not probs_janelas:
+            return None
+        n_blocos = max(1, (len(mono) - blk_size) // blk_size + 1)
+        medias: list[float] = []
+        for idx_b in range(n_blocos):
+            ini_s = idx_b * blk_size
+            fim_s = ini_s + blk_size
+            j0 = min(len(probs_janelas) - 1, ini_s // janela)
+            j1 = min(len(probs_janelas), max(j0 + 1, (fim_s + janela - 1) // janela))
+            medias.append(sum(probs_janelas[j0:j1]) / (j1 - j0))
+        return medias
+    except Exception:  # noqa: BLE001 — fronteira defensiva: fallback determinístico para RMS
+        return None
+
+
+def _escolher_corte_em_pausa(
+    audio_mono: np.ndarray,
+    sample_rate: int,
+    alvo: int,
+    min_pos: int,
+    max_pos: int,
+    usar_silero: bool,
+    fabrica_silero: Callable[[], object] | None = None,
+) -> int:
+    """Escolhe o ponto de menor fala (Silero VAD + RMS) dentro de [min_pos, max_pos]."""
+    if max_pos <= min_pos:
+        return min(max(alvo, min_pos), max_pos) if min_pos <= max_pos else alvo
+    blk_size = max(1, int(sample_rate * 0.10))
+    sub = audio_mono[min_pos:max_pos]
+    if len(sub) < blk_size * 2:
+        return min(max(alvo, min_pos), max_pos)
+
+    offsets = list(range(0, len(sub) - blk_size + 1, blk_size))
+    rms_vals = [compute_rms(sub[off : off + blk_size]) for off in offsets]
+    probs_silero = (
+        _pontuar_silero_por_bloco(sub, blk_size, fabrica_silero=fabrica_silero)
+        if usar_silero and sample_rate == TAXA_WHISPER
+        else None
+    )
+
+    melhor_corte = min(max(alvo, min_pos), max_pos)
+    menor_score = float("inf")
+    rms_max = max(rms_vals) if rms_vals else 0.0
+    for idx, off in enumerate(offsets):
+        if probs_silero is not None and idx < len(probs_silero):
+            rms_norm = (rms_vals[idx] / rms_max) if rms_max > 0 else 0.0
+            score = probs_silero[idx] + 0.05 * rms_norm
+        else:
+            score = rms_vals[idx]
+        if score < menor_score:
+            menor_score = score
+            melhor_corte = min_pos + off + (blk_size // 2)
+    return melhor_corte
+
+
+def fatiar_ditado_em_pausas(
+    audio_data: np.ndarray,
+    sample_rate: int = TAXA_WHISPER,
+    limite_sem_fatiar_s: float = LIMITE_DITADO_SEM_FATIAR_S,
+    max_bloco_s: float = MAX_BLOCO_DITADO_S,
+    janela_busca_s: float = _JANELA_BUSCA_PAUSA_DITADO_S,
+    usar_silero: bool = True,
+    fabrica_silero: Callable[[], object] | None = None,
+) -> list[io.BytesIO]:
+    """Fatia ditados acima de `limite_sem_fatiar_s` em blocos balanceados (<= `limite_sem_fatiar_s`),
+    cortando no vale de menor fala (Silero VAD + RMS) sem criar caudas curtas.
+
+    Garante que cada bloco caiba dentro de uma única janela nativa de 30 s do Whisper na Groq,
+    evitando cortes cegos de palavra e surtos de alucinação em fronteiras internas de 30 s.
+    """
+    total = len(audio_data)
+    if total == 0 or not sample_rate or (total / float(sample_rate)) <= limite_sem_fatiar_s:
+        return [convert_to_wav(audio_data, sample_rate=sample_rate)]
+
+    dur_s = total / float(sample_rate)
+    n_blocos = max(2, math.ceil(dur_s / max_bloco_s))
+    audio_mono = np.mean(audio_data, axis=1) if audio_data.ndim > 1 else audio_data
+    janela = int(sample_rate * janela_busca_s)
+    max_abs = int(sample_rate * limite_sem_fatiar_s)
+    min_bloco = min(int(sample_rate * MIN_BLOCO_DITADO_S), total // (n_blocos * 2))
+
+    cortes: list[int] = [0]
+    inicio = 0
+    for i in range(1, n_blocos):
+        restantes = n_blocos - i
+        alvo = round(total * i / n_blocos)
+        min_pos = max(inicio + min_bloco, alvo - janela, total - restantes * max_abs)
+        max_pos = min(inicio + max_abs, alvo + janela, total - restantes * min_bloco)
+        corte = _escolher_corte_em_pausa(
+            audio_mono,
+            sample_rate,
+            alvo,
+            min_pos,
+            max_pos,
+            usar_silero=usar_silero,
+            fabrica_silero=fabrica_silero,
+        )
+        cortes.append(corte)
+        inicio = corte
+    cortes.append(total)
+
+    return [
+        convert_to_wav(audio_data[cortes[k] : cortes[k + 1]], sample_rate=sample_rate)
+        for k in range(len(cortes) - 1)
+    ]
+
+
+def fatiar_wav_ditado_em_pausas(
+    fonte: str | io.BytesIO,
+    limite_sem_fatiar_s: float = LIMITE_DITADO_SEM_FATIAR_S,
+    max_bloco_s: float = MAX_BLOCO_DITADO_S,
+    usar_silero: bool = True,
+    fabrica_silero: Callable[[], object] | None = None,
+) -> list[io.BytesIO]:
+    """Lê WAV em memória/disco, normaliza para mono 16 kHz e fatia o ditado em pausas (<30 s)."""
+    if isinstance(fonte, io.BytesIO):
+        fonte.seek(0)
+    audio_data, sr = sf.read(fonte, dtype="float32")
+    if len(audio_data.shape) > 1:
+        audio_data = np.mean(audio_data, axis=1)
+    audio_data = para_taxa_whisper(audio_data, sr)
+    return fatiar_ditado_em_pausas(
+        audio_data,
+        sample_rate=TAXA_WHISPER,
+        limite_sem_fatiar_s=limite_sem_fatiar_s,
+        max_bloco_s=max_bloco_s,
+        usar_silero=usar_silero,
+        fabrica_silero=fabrica_silero,
+    )
 

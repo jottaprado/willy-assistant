@@ -104,27 +104,30 @@ def criar_env_do_template() -> None:
                 print(f"[Config] Falha ao copiar vocabulario.txt para {VOCAB_FILE}: {e!r}", file=sys.stderr)
 
 # "Willy" primeiro: é o nome do assistente, e fora do vocabulário o Whisper escrevia "Weeley" e
-# "Willi". O corte do orçamento tira o fim da base; com o vocabulário da pessoa cheio, a base
-# inteira sai, e por isso o get_prompt_context também o põe entre os termos dela.
-# Mantido enxuto e sem cadeias de siglas em CAIXA ALTA (API, SQL, HTML, CSS, JSON, PR), que o
-# Whisper v3 já reconhece e que induziam alucinação em lista de siglas durante pausas longas.
+# "Willi". Em formato de prosa natural curta (e teto MAX_WHISPER_PROMPT_LEN=450, bem abaixo do
+# limite real de 224 tokens BPE do Whisper), para ancorar o decodificador em prosa e evitar que
+# estoure os 224 tokens descartando o cabeçalho ou imitando listas longas de siglas em CAIXA ALTA.
+WHISPER_MODELO_PADRAO = "whisper-large-v3-turbo"
+WHISPER_MODELO_PRECISO = "whisper-large-v3"
+MAX_WHISPER_PROMPT_LEN = 450
+_ANCORA_PROSA_PT = "Ditado em português com Willy:"
+_ANCORA_PROSA_EN = "Voice dictation with Willy:"
+
 DEV_PROMPT_CONTEXT = (
-    "Vocabulário técnico de programação: "
-    "Willy, TypeScript, JavaScript, Python, Docker, GitHub, React, Node, "
-    "backend, frontend, deploy, webhook."
+    "Transcrição de ditado em português com o assistente Willy e vocabulário técnico de programação: "
+    "TypeScript, JavaScript, Python, Docker, GitHub, React, Node."
 )
 
 # O cabeçalho em português: o "Bilingual software, tech and business vocabulary:" em inglês
 # induzia o Whisper a trocar de idioma nas pausas de um ditado em português.
 DEV_PROMPT_CONTEXT_BILINGUAL = (
     f"{DEV_PROMPT_CONTEXT} "
-    "Vocabulário bilíngue: roadmap, sprint, pipeline, release."
+    "Vocabulário bilíngue usado na conversa: roadmap, sprint, pipeline, release."
 )
 
 DEV_PROMPT_CONTEXT_EN = (
-    "Technical programming vocabulary: "
-    "Willy, TypeScript, JavaScript, Python, Docker, GitHub, React, Node, "
-    "backend, frontend, deploy, webhook, pipeline, release."
+    "Voice dictation transcript with the assistant Willy and technical programming vocabulary: "
+    "TypeScript, JavaScript, Python, Docker, GitHub, React, Node, pipeline, release."
 )
 
 SAMPLE_RATE = 16000
@@ -395,8 +398,8 @@ class ConfigManager:
                 and tecla_do_atalho(self.translate_es_hotkey) in self._teclas_dos_outros_atalhos("translate_es_hotkey")):
             self.translate_es_hotkey = ""
 
-        self.model = os.getenv("GROQ_MODEL", "whisper-large-v3-turbo").strip()
-        self.translate_model = os.getenv("GROQ_TRANSLATE_MODEL", "whisper-large-v3").strip()
+        self.model = os.getenv("GROQ_MODEL", WHISPER_MODELO_PADRAO).strip()
+        self.translate_model = os.getenv("GROQ_TRANSLATE_MODEL", WHISPER_MODELO_PRECISO).strip()
         # Um modelo desligado na Groq vira o substituto, e o .env é corrigido: sem isso, todo
         # refino falhava. A config recusava "gpt-oss" e "qwen", que são os substitutos.
         raw_llm = os.getenv("GROQ_LLM_MODEL", "").strip()
@@ -706,8 +709,9 @@ class ConfigManager:
     def get_prompt_context(self) -> str:
         """
         Retorna o contexto de vocabulário otimizado para o Whisper da Groq.
-        Combina o vocabulário base com os termos personalizados do usuário,
-        removendo duplicatas e garantindo estrita observância ao limite de 896 caracteres da Groq.
+        Combina a base em prosa curta com os termos personalizados do usuário,
+        removendo duplicatas e respeitando o limite MAX_WHISPER_PROMPT_LEN (450 caracteres),
+        bem abaixo do teto real de 224 tokens BPE do Whisper.
         """
         base_context = DEV_PROMPT_CONTEXT
         lang = getattr(self, "input_language", "auto")
@@ -722,7 +726,24 @@ class ConfigManager:
         termos = self.vocab_store.get_vocab_terms()
         if not any(t.strip().lower() == "willy" for t in termos):
             termos = ["Willy"] + list(termos)
-        return self.vocab_store.build_prompt_context(base_context, custom_terms=termos)
+        ctx = self.vocab_store.build_prompt_context(
+            base_context,
+            custom_terms=termos,
+            max_prompt_len=MAX_WHISPER_PROMPT_LEN,
+        )
+        # Mesmo com vocabulário cheio (ex.: 50+ termos antigos), preserva uma âncora curta em prosa
+        # no início para o Whisper nunca receber apenas uma parede de termos separados por vírgula.
+        if not ctx.startswith(base_context[:18]):
+            ancora = _ANCORA_PROSA_EN if lang == "en" else _ANCORA_PROSA_PT
+            termos_sem_willy = [t for t in termos if t.strip().lower() != "willy"]
+            orcamento = max(0, MAX_WHISPER_PROMPT_LEN - len(ancora) - 1)
+            sufixo = self.vocab_store.build_prompt_context(
+                "",
+                custom_terms=termos_sem_willy,
+                max_prompt_len=orcamento,
+            )
+            ctx = f"{ancora} {sufixo}".strip() if sufixo else ancora
+        return ctx
 
     def load_replacements(self) -> dict[str, str]:
         """Lê o dicionário de substituições fonéticas/automáticas do arquivo JSON."""

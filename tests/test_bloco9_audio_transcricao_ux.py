@@ -716,6 +716,248 @@ class TestAntiAlucinacao(unittest.TestCase):
         self.assertNotIn("TextoSegredoDelta", log_sem_seg)
         self.assertNotIn("TREMOR", log_sem_seg)
 
+    def test_surto_curto_com_caixa_mista_anomala_e_sigla_repetida_sai_preservando_listas_reais(self):
+        from core.groq_service import sem_surto_de_alucinacao
+
+        surto_curto = "ZXCabc, QK1, QK2, VRTL, BXP, QK2!"
+        bruto = f"Podemos revisar o layout do painel antes da publicação? {surto_curto} Os indicadores principais continuam legíveis."
+        esperado = "Podemos revisar o layout do painel antes da publicação? Os indicadores principais continuam legíveis."
+        self.assertEqual(esperado, sem_surto_de_alucinacao(bruto))
+        self.assertEqual(esperado, texto_limpo_da_transcricao(_verbose(_seg(" " + bruto))))
+
+        # Controles negativos obrigatorios: sequencias limpas, plurais validos (mesmo com sigla repetida) e listas sem repeticao ficam.
+        legitimos = (
+            "Testamos PS1, PS2, PS3, PS4, PS5, PS6 ontem.",
+            "Os serviços usam APIs, URLs, PDFs, HTTPs, SDKs, LLMs em produção.",
+            "Comparamos APIs, AWS, GCP, SDK, URL, AWS na migração.",
+            "ZXCabc, Ana, Bruno, Carlos, Daniela, Eduardo participaram.",
+            "ZXCabc, QK1, QK2, VRTL, BXP, MNT seguem sem repetição.",
+            "A lista inclui QK1, QK2, VRTL, BXP, QK2 sem caixa mista.",
+        )
+        for texto in legitimos:
+            with self.subTest(texto=texto[:45]):
+                self.assertEqual(texto, sem_surto_de_alucinacao(texto))
+
+    def test_telemetria_whisper_inclui_duracao_e_faixa_alerta_sem_texto_e_audio_registra_status_portaudio(self):
+        from contextlib import redirect_stderr
+
+        from core.audio import AudioManager
+
+        def _seg_t(texto, start, end, sem_fala=0.05, logprob=-0.20, compressao=1.20):
+            return {
+                "text": texto,
+                "start": start,
+                "end": end,
+                "no_speech_prob": sem_fala,
+                "avg_logprob": logprob,
+                "compression_ratio": compressao,
+            }
+
+        resp = _verbose(
+            _seg_t(" InicioSecretoAlfa.", 0.0, 15.0),
+            _seg_t(" RuidoSecretoBeta descartado por confianca", 15.0, 30.5, sem_fala=0.10, logprob=-1.55),
+            _seg_t(" FimSecretoGama.", 30.5, 40.8),
+        )
+        err = io.StringIO()
+        with redirect_stderr(err):
+            saida = texto_limpo_da_transcricao(resp)
+        self.assertEqual("InicioSecretoAlfa. FimSecretoGama.", saida)
+        log = err.getvalue()
+        self.assertIn("duracao=40.8s", log)
+        self.assertIn("faixa_alerta=15.0-30.5s", log)
+        for proibido in ("InicioSecretoAlfa", "RuidoSecretoBeta", "FimSecretoGama"):
+            self.assertNotIn(proibido, log)
+
+        # PortAudio status: silencioso quando limpo, 1 linha agregada no stop quando ha overflow/flags.
+        mgr = AudioManager(sample_rate=16000)
+        mgr.stream = MagicMock(active=True)
+        self.assertTrue(mgr.start_recording("transcribe"))
+        mgr.append_audio(np.zeros((320, 1), dtype=np.float32))
+        mgr.registrar_status_audio(None)
+        err_limpo = io.StringIO()
+        with redirect_stderr(err_limpo):
+            mgr.stop_recording_com_taxa()
+        self.assertEqual("", err_limpo.getvalue())
+
+        self.assertTrue(mgr.start_recording("transcribe"))
+        mgr.append_audio(np.zeros((320, 1), dtype=np.float32))
+        mgr.registrar_status_audio(SimpleNamespace(input_overflow=True, __bool__=lambda _s: True))
+        mgr.registrar_status_audio(SimpleNamespace(input_overflow=False, __bool__=lambda _s: True))
+        err_status = io.StringIO()
+        with redirect_stderr(err_status):
+            mgr.stop_recording_com_taxa()
+        self.assertIn("[AudioManager]", err_status.getvalue())
+        self.assertIn("overflows=1", err_status.getvalue())
+        self.assertIn("eventos=2", err_status.getvalue())
+        # O proprio stop zera os contadores de imediato (nao depende do proximo start_recording).
+        self.assertEqual(0, mgr._status_audio_eventos)
+        self.assertEqual(0, mgr._status_audio_overflows)
+
+        # Proxima gravacao comeca com contadores zerados.
+        self.assertTrue(mgr.start_recording("transcribe"))
+        mgr.append_audio(np.zeros((320, 1), dtype=np.float32))
+        err_reset = io.StringIO()
+        with redirect_stderr(err_reset):
+            mgr.stop_recording_com_taxa()
+        self.assertEqual("", err_reset.getvalue())
+
+    def test_fatiar_ditado_em_pausas_balanceia_blocos_e_pipeline_junta_com_espaco(self):
+        import wave
+
+        from core.audio_processing.dsp import convert_to_wav, fatiar_ditado_em_pausas
+        from core.pipeline.transcription_pipeline import PipelineContext, TranscriptionPipeline
+
+        sr = 16000
+
+        def _dur_wav(buf: io.BytesIO) -> float:
+            buf.seek(0)
+            with wave.open(buf) as w:
+                return w.getnframes() / w.getframerate()
+
+        # 1. Audio <= 28 s nao fatia.
+        curto = np.full(sr * 28, 0.2, dtype=np.float32)
+        blocos_curto = fatiar_ditado_em_pausas(curto, sample_rate=sr, usar_silero=False)
+        self.assertEqual(1, len(blocos_curto))
+        self.assertAlmostEqual(28.0, _dur_wav(blocos_curto[0]), delta=0.05)
+
+        # 2. Audio de 41 s com pausa real em t=22.0..22.6 s corta dentro da pausa e mantem ambos <= 28 s.
+        audio_41 = np.full(sr * 41, 0.25, dtype=np.float32)
+        audio_41[int(22.0 * sr):int(22.6 * sr)] = 0.001
+        blocos_41 = fatiar_ditado_em_pausas(audio_41, sample_rate=sr, usar_silero=False)
+        self.assertEqual(2, len(blocos_41))
+        d0, d1 = _dur_wav(blocos_41[0]), _dur_wav(blocos_41[1])
+        self.assertGreaterEqual(d0, 21.9)
+        self.assertLessEqual(d0, 22.7)
+        self.assertAlmostEqual(41.0, d0 + d1, delta=0.05)
+
+        # 3. Audio de 30 s (logo acima de 28 s) divide balanceado (~15 s + ~15 s), sem cauda minuscula.
+        audio_30 = np.full(sr * 30, 0.20, dtype=np.float32)
+        blocos_30 = fatiar_ditado_em_pausas(audio_30, sample_rate=sr, usar_silero=False)
+        self.assertEqual(2, len(blocos_30))
+        self.assertGreaterEqual(_dur_wav(blocos_30[0]), 10.0)
+        self.assertGreaterEqual(_dur_wav(blocos_30[1]), 10.0)
+
+        # 4. Com Silero injetavel, escolhe o trecho sem voz (t=18.5..19.1 s) mesmo com energia alta, e cai para RMS se falhar.
+        audio_silero = np.full(sr * 40, 0.15, dtype=np.float32)
+        audio_silero[int(18.5 * sr):int(19.1 * sr)] = 0.35  # barulho nao-voz mais alto que a fala
+
+        class _SileroFalso:
+            window_size_samples = 512
+
+            def reset(self):
+                self._i = 0
+
+            def process(self, mv):
+                self._i = getattr(self, "_i", 0) + 1
+                arr = np.frombuffer(mv, dtype=np.float32)
+                # Energia > 0.30 marca como barulho nao-voz (prob 0.02); fala normal prob 0.90.
+                return 0.02 if float(np.mean(np.abs(arr))) > 0.30 else 0.90
+
+        blocos_sil = fatiar_ditado_em_pausas(audio_silero, sample_rate=sr, usar_silero=True, fabrica_silero=_SileroFalso)
+        self.assertEqual(2, len(blocos_sil))
+        d_sil = _dur_wav(blocos_sil[0])
+        self.assertGreaterEqual(d_sil, 18.4)
+        self.assertLessEqual(d_sil, 19.2)
+
+        # Falha do Silero cai para RMS sem levantar excecao.
+        blocos_fb = fatiar_ditado_em_pausas(
+            audio_41, sample_rate=sr, usar_silero=True, fabrica_silero=lambda: (_ for _ in ()).throw(RuntimeError("sem dll"))
+        )
+        self.assertEqual(2, len(blocos_fb))
+
+        # 5. Integracao no TranscriptionPipeline: 38 s em transcribe usa transcribe_chunks com separador=" ",
+        # enquanto 38 s em meeting e 10 s em transcribe usam transcribe direto.
+        with tempfile.TemporaryDirectory() as pasta:
+            wav_38 = convert_to_wav(np.full(sr * 38, 0.2, dtype=np.float32), sample_rate=sr).getvalue()
+            wav_10 = convert_to_wav(np.full(sr * 10, 0.2, dtype=np.float32), sample_rate=sr).getvalue()
+            servico_real = GroqService(api_key="gsk_teste")
+            servico_real.transcribe = MagicMock(side_effect=["Primeira parte.", "Segunda parte."])
+            groq_mock = MagicMock()
+            groq_mock.transcribe.return_value = "Texto unico."
+            groq_mock.transcribe_chunks.side_effect = servico_real.transcribe_chunks
+            groq_mock.refine_text.side_effect = servico_real.refine_text
+            groq_mock.summarize_meeting.return_value = "## Ata\nResumo completo da reuniao."
+            cfg = MagicMock(
+                groq_api_key="gsk_teste",
+                clipboard_only=False,
+                private_mode=True,
+                clean_fillers=False,
+                refine_prompt=False,
+                smart_paragraphing=False,
+                tone="natural",
+                processing_profile="dev",
+                input_language="pt",
+                silero_vad=False,
+            )
+            cfg.load_replacements.return_value = {}
+            cfg.get_prompt_context.return_value = "Ditado com Willy."
+            cfg.get_vocab_terms.return_value = []
+            cfg.get_app_context_rules.return_value = []
+            audio_mock = MagicMock(is_processing=False)
+            audio_mock.lock = MagicMock()
+            audio_mock.lock.__enter__ = lambda _s: None
+            audio_mock.lock.__exit__ = lambda *_a: False
+            snippets = MagicMock()
+            snippets.match_and_expand.return_value = None
+            inj = MagicMock()
+            inj.paste_text.return_value = True
+            pipe = TranscriptionPipeline(
+                groq_service=groq_mock,
+                config_mgr=cfg,
+                audio_mgr=audio_mock,
+                injector=inj,
+                sound_mgr=MagicMock(),
+                snippet_mgr=snippets,
+                ui_notifier=lambda *a, **k: None,
+                failed_audio_path=os.path.join(pasta, "avulso.wav"),
+                user_data_dir=pasta,
+            )
+            with (
+                patch("core.pipeline.transcription_pipeline._foco_numa_janela_do_willy", return_value=False),
+                patch("core.pipeline.transcription_pipeline._foco_no_shell", return_value=False),
+            ):
+                res_38 = pipe.process(PipelineContext(wav_bytes=wav_38, modo="transcribe"))
+                self.assertTrue(res_38.success)
+                self.assertEqual("Primeira parte. Segunda parte.", res_38.text)
+                groq_mock.transcribe_chunks.assert_called_once()
+                self.assertEqual(" ", groq_mock.transcribe_chunks.call_args.kwargs.get("separador"))
+                self.assertEqual(2, len(groq_mock.transcribe_chunks.call_args.args[0]))
+
+                # 10 s em transcribe vai inteiro.
+                groq_mock.transcribe_chunks.reset_mock()
+                groq_mock.transcribe.reset_mock()
+                res_10 = pipe.process(PipelineContext(wav_bytes=wav_10, modo="transcribe"))
+                self.assertTrue(res_10.success)
+                groq_mock.transcribe.assert_called_once()
+                groq_mock.transcribe_chunks.assert_not_called()
+
+                # 38 s em meeting continua numa chamada unica (sem fatiar em <28 s), inclusive em _transcrever_whisper.
+                groq_mock.transcribe_chunks.reset_mock()
+                groq_mock.transcribe.reset_mock()
+                ctx_meet = PipelineContext(wav_bytes=wav_38, modo="meeting")
+                res_meet = pipe.process(ctx_meet)
+                self.assertTrue(res_meet.success)
+                self.assertFalse(pipe._ditado_deve_fatiar(io.BytesIO(wav_38), ctx_meet))
+                groq_mock.transcribe.assert_called_once()
+                groq_mock.transcribe_chunks.assert_not_called()
+
+                # 38 s em translate_es com falha no bloco 2 recupera ambos os blocos no reenvio (nao trunca no bloco 0).
+                cfg.private_mode = False
+                groq_mock.transcribe_chunks.reset_mock()
+                groq_mock.translate_to_spanish.side_effect = lambda texto, **_k: f"ES: {texto}"
+                servico_real.transcribe = MagicMock(
+                    side_effect=["Parte um.", ConnectionError("queda"), "Parte dois."]
+                )
+                res_es_falha = pipe.process(PipelineContext(wav_bytes=wav_38, modo="translate_es"))
+                self.assertFalse(res_es_falha.success)
+                pendente = pipe.fila.mais_recente()
+                self.assertIsNotNone(pendente)
+                res_es_ok = pipe.process(
+                    PipelineContext(wav_bytes=wav_38, modo="translate_es", retry_path=pendente[0])
+                )
+                self.assertTrue(res_es_ok.success)
+                self.assertEqual("ES: Parte um. Parte dois.", res_es_ok.text)
+
 
 class TestNomeDoWilly(unittest.TestCase):
     def test_grafias_do_whisper_viram_willy(self):
@@ -809,6 +1051,37 @@ class TestVocabulario(unittest.TestCase):
         self.assertLessEqual(len(termos_padrao), 30)
         for sigla in ("API", "SQL", "PR", "CI/CD", "RAG"):
             self.assertNotIn(sigla, termos_padrao)
+
+    def test_prompt_em_prosa_curta_fica_abaixo_de_450_chars_e_preserva_ancora_com_vocabulario_cheio(self):
+        from core.config import MAX_WHISPER_PROMPT_LEN, ConfigManager
+
+        self.assertLessEqual(MAX_WHISPER_PROMPT_LEN, 450)
+        self.assertLessEqual(DEV_PROMPT_CONTEXT.count(","), 10)
+        self.assertLessEqual(DEV_PROMPT_CONTEXT_BILINGUAL.count(","), 12)
+        self.assertIn("ditado", DEV_PROMPT_CONTEXT.lower())
+
+        with tempfile.TemporaryDirectory() as pasta:
+            vocab = os.path.join(pasta, "vocabulario.txt")
+            with open(vocab, "w", encoding="utf-8") as f:
+                f.write("\n".join(f"TermoPersonalizado{i}" for i in range(60)))
+            arquivos = {
+                "VOCAB_FILE": vocab,
+                "ENV_FILE": os.path.join(pasta, ".env"),
+                "HISTORY_FILE": os.path.join(pasta, ".history.json"),
+                "REPLACEMENTS_FILE": os.path.join(pasta, ".replacements.json"),
+            }
+            with patch.multiple("core.config", **arquivos), patch.dict(os.environ, {"INPUT_LANGUAGE": "auto"}):
+                ctx = ConfigManager().get_prompt_context()
+            with patch.multiple("core.config", **arquivos), patch.dict(os.environ, {"INPUT_LANGUAGE": "en"}):
+                ctx_en = ConfigManager().get_prompt_context()
+        self.assertLessEqual(len(ctx), MAX_WHISPER_PROMPT_LEN)
+        self.assertIn("Willy", ctx)
+        self.assertEqual(1, ctx.count("Willy"))
+        self.assertIn("TermoPersonalizado0", ctx)
+        # Mesmo com 60 termos da pessoa, o inicio preserva a ancora completa em prosa (nao vira lista crua nem fragmento).
+        self.assertTrue(ctx.startswith("Ditado em português com Willy:"))
+        self.assertLessEqual(len(ctx_en), MAX_WHISPER_PROMPT_LEN)
+        self.assertTrue(ctx_en.startswith("Voice dictation with Willy:"))
 
 
 class TestIsolamentoDoIdioma(unittest.TestCase):
