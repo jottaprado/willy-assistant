@@ -91,6 +91,9 @@ _CORRIDA_LISTA_ALUCINADA = re.compile(
     rf"(?<!\w){_ITEM_LISTA_ALUCINADA}(?:,\s*{_ITEM_LISTA_ALUCINADA}){{5,}}(?!\w)"
 )
 _ALONGAMENTO_DE_LETRA = re.compile(r"([A-Za-zÀ-ÿ])\1{3,}")
+# Caixa mista anômala (3+ maiúsculas coladas em 2+ minúsculas, ex.: "ZXCabc"): assinatura típica
+# de tokenização quebrada em surtos curtos do Whisper, fora de plurais comuns (APIs, URLs, PDFs).
+_CAIXA_MISTA_ANOMALA = re.compile(r"\b[A-ZÀ-Ý]{3,}[a-zà-ÿ]{2,}\b")
 
 
 def _e_legenda(texto: str, fraco: bool = False) -> bool:
@@ -142,8 +145,10 @@ def _eh_surto_de_lista_itens(itens: list[str], fraco: bool = False) -> bool:
     n_caps = 0
     n_longas = 0
     alongado = False
+    caixa_mista = False
     contagem_itens: Counter[str] = Counter()
     contagem_palavras: Counter[str] = Counter()
+    contagem_radicais: Counter[str] = Counter()
     for item in itens:
         caps, longa = _eh_item_caixa_alta(item)
         if caps:
@@ -152,19 +157,24 @@ def _eh_surto_de_lista_itens(itens: list[str], fraco: bool = False) -> bool:
             n_longas += 1
         if not alongado and _ALONGAMENTO_DE_LETRA.search(item):
             alongado = True
+        if not caixa_mista and _CAIXA_MISTA_ANOMALA.search(item):
+            caixa_mista = True
         norm_item = normalize_for_search(item).strip()
         if len(norm_item) >= 2:
             contagem_itens[norm_item] += 1
         for pal in re.findall(r"[a-zà-öø-ÿ]{3,}", norm_item):
             contagem_palavras[pal] += 1
+        for rad in re.findall(r"[a-zà-öø-ÿ]{2,}", norm_item):
+            contagem_radicais[rad] += 1
 
     if n_caps / n < 0.50:
         return False
-    max_rep = max(
-        max(contagem_itens.values(), default=0),
-        max(contagem_palavras.values(), default=0),
-    )
+    max_item_rep = max(contagem_itens.values(), default=0)
+    max_rep = max(max_item_rep, max(contagem_palavras.values(), default=0))
+    max_rad_rep = max(contagem_radicais.values(), default=0)
     if n_caps >= 4 and n_longas >= 4 and (alongado or max_rep >= 3):
+        return True
+    if caixa_mista and n_caps >= 4 and (max_item_rep >= 2 or max_rad_rep >= 3):
         return True
     min_itens, min_caps, min_longas = (8, 6, 5) if fraco else (12, 8, 7)
     return n >= min_itens and n_caps >= min_caps and n_longas >= min_longas
@@ -309,25 +319,36 @@ def texto_limpo_da_transcricao(resposta: Any) -> str:
     pior_logprob = 0.0
     max_no_speech = 0.0
     max_compressao = 1.0
+    duracao_s = 0.0
+    faixa_alerta = ""
     if segmentos is not None and segmentos:
         n_segs = len(segmentos)
         pior_logprob = min(_medida(s, "avg_logprob", 0.0) for s in segmentos)
         max_no_speech = max(_medida(s, "no_speech_prob", 0.0) for s in segmentos)
         max_compressao = max(_medida(s, "compression_ratio", 1.0) for s in segmentos)
+        duracao_s = max(_medida(s, "end", 0.0) for s in segmentos)
         n_fracos = sum(1 for s in segmentos if _segmento_fraco(s))
         falados = [s for s in segmentos if not segmento_sem_fala(s)]
         mantidos = _sem_cauda_de_legenda(falados)
         n_descartados = n_segs - len(mantidos)
+        mantidos_ids = {id(s) for s in mantidos}
+        alertas = [s for s in segmentos if id(s) not in mantidos_ids or _segmento_fraco(s)]
+        if alertas:
+            ini_a = min(_medida(s, "start", 0.0) for s in alertas)
+            fim_a = max(_medida(s, "end", 0.0) for s in alertas)
+            if fim_a > 0.0:
+                faixa_alerta = f" faixa_alerta={ini_a:.1f}-{fim_a:.1f}s"
         texto = "".join(_texto_do_segmento(s) for s in mantidos)
     else:
         bruto = getattr(resposta, "text", "")
         texto = _sem_legenda_no_fim(bruto.strip() if isinstance(bruto, str) else "")
     texto, n_surtos = _remover_surtos_de_alucinacao(texto.strip())
     if n_descartados > 0 or n_fracos > 0 or n_surtos > 0:
+        extra_tempo = f" duracao={duracao_s:.1f}s{faixa_alerta}" if duracao_s > 0.0 else ""
         print(
             f"[Whisper] segmentos={n_segs} descartados={n_descartados} fracos={n_fracos} "
             f"surtos={n_surtos} pior_logprob={pior_logprob:.2f} "
-            f"max_no_speech={max_no_speech:.2f} max_compressao={max_compressao:.2f}",
+            f"max_no_speech={max_no_speech:.2f} max_compressao={max_compressao:.2f}{extra_tempo}",
             file=sys.stderr,
         )
     return TextProcessor.normalizar_nome_do_willy(sem_vazamento_do_prompt(texto))
@@ -665,6 +686,12 @@ class GroqService:
         """Limpa o registro de fallback 429 da thread atual."""
         self._local.fallback_429 = None
 
+    def set_model(self, model_name: str) -> None:
+        """Altera o modelo Whisper utilizado para transcrição."""
+        limpo = str(model_name or "").strip()
+        if limpo:
+            self.model = limpo
+
     def set_llm_model(self, model_name: str) -> None:
         """Altera o modelo LLM utilizado para refino e resumos."""
         if model_name:
@@ -863,7 +890,8 @@ class GroqService:
                           progress_callback: Callable[[int, int], None] | None = None,
                           ja_transcritos: dict[int, str] | None = None,
                           ao_transcrever: Callable[[int, str], None] | None = None,
-                          language: str | None = None, traduzir: bool = False) -> str:
+                          language: str | None = None, traduzir: bool = False,
+                          separador: str = "\n\n") -> str:
         """
         Transcreve múltiplos blocos de áudio sequencialmente e junta o texto.
         Garante que reuniões de 30min a 2h sejam processadas sem erro de limite da Groq.
@@ -888,7 +916,7 @@ class GroqService:
                     ao_transcrever(idx, t)
             if t:
                 textos.append(t)
-        return "\n\n".join(textos)
+        return separador.join(textos)
 
     def transcribe_file(self, file_path: str, prompt_context: str,
                         progress_callback: Callable[[str], None] | None = None,

@@ -132,6 +132,9 @@ class AudioManager:
         # Troca de microfone pedida durante uma gravação: aplicada quando ela termina, para
         # não misturar duas taxas de amostragem no mesmo self.buffer.
         self._troca_pendente = False
+        # Flags PortAudio (ex.: input_overflow) acumuladas na gravação atual para log agregado.
+        self._status_audio_eventos = 0
+        self._status_audio_overflows = 0
 
 
     @staticmethod
@@ -329,6 +332,8 @@ class AudioManager:
             self._noise_tracker.reset()
             self.porteiro_silero.reset(self.actual_sample_rate)
             self.last_status_msg = ""
+            self._status_audio_eventos = 0
+            self._status_audio_overflows = 0
             self.is_recording = True
             self.is_stopping = False
 
@@ -438,6 +443,17 @@ class AudioManager:
                 else:
                     self.buffer.append(indata.copy())
 
+    def registrar_status_audio(self, status) -> None:
+        """Contabiliza flags não-vazias do PortAudio (ex.: input_overflow) durante a gravação."""
+        if not status:
+            return
+        overflow = bool(getattr(status, "input_overflow", False))
+        with self.lock:
+            if self.is_recording:
+                self._status_audio_eventos += 1
+                if overflow:
+                    self._status_audio_overflows += 1
+
     def stop_recording(self) -> tuple[np.ndarray, str] | None:
         """Finaliza a gravação e retorna os dados brutos concatenados e o modo.
 
@@ -469,6 +485,17 @@ class AudioManager:
             # _create_input_stream reescreve actual_sample_rate com a taxa do device novo.
             taxa_mic = self.actual_sample_rate
             taxa_sistema = self.system_actual_sample_rate or taxa_mic
+            status_eventos = self._status_audio_eventos
+            status_overflows = self._status_audio_overflows
+            self._status_audio_eventos = 0
+            self._status_audio_overflows = 0
+
+        if status_eventos > 0:
+            print(
+                f"[AudioManager] status PortAudio na gravação: "
+                f"overflows={status_overflows} eventos={status_eventos}",
+                file=sys.stderr,
+            )
 
         self._fechar_stream(sys_stream)
         self._aplicar_troca_pendente()
